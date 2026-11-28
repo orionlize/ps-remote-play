@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/chiaki-sys", "crates/chiaki", "tools/probe"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+chiaki-sys = { path = "crates/chiaki-sys" }
+chiaki = { path = "crates/chiaki" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = { version = "0.11", default-features = false }
+libc = "0.2"
+log = "0.4"

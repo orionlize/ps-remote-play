@@ -1,0 +1,15 @@
+[package]
+name = "chiaki-sys"
+description = "Raw FFI bindings to the chiaki-ng Remote Play protocol library, built from third_party/chiaki-ng"
+links = "chiaki"
+# bindgen output; the sys crate stays on 2021
+edition = "2021"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+bindgen = "0.72"
+cc = "1"
+pkg-config = "0.3"
