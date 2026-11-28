@@ -1,6 +1,6 @@
 # PS5 弱网串流方案 · 需求文档
 
-> 版本 v0.5 · 2026-11-27 · 状态：需求已确认，M0 预研进行中（决策记录见第 11 节；改动见文末变更记录）
+> 版本 v0.6 · 2026-11-28 · 状态：需求已确认，M0 预研进行中（决策记录见第 11 节；改动见文末变更记录）
 >
 > 约定：**阶段** M0 预研 / M1 网关 MVP / M2 完善与直连兜底 / M3 增强 / 后续（当前计划之外）；**模式** 通用 / 直连 / 网关；⚠️ 表示依赖 M0 验证的假设。文中数值均为初版目标，M0 测出基线后再校准。
 
@@ -200,7 +200,7 @@ flowchart LR
 | ID | 需求 | 模式 | 阶段 |
 |---|---|---|---|
 | FR-AV-01 | 视频：H.264 / HEVC，720p / 1080p，30 / 60fps，码率可调，硬件解码优先 | 通用 | M1 |
-| FR-AV-02 | 低延迟解码：优先 Vulkan 硬解，回退 VA-API / NVDEC，都不可用时（如 Apple Silicon 上的 Asahi Linux）回退低延迟软解；硬解结果零拷贝进入渲染管线；解码队列不超过 1 帧 | 通用 | M1 |
+| FR-AV-02 | 低延迟解码：优先 Vulkan 硬解，回退 VA-API / NVDEC，都不可用时回退低延迟软解；硬解结果零拷贝进入渲染管线；解码队列不超过 1 帧。Apple Silicon 上的 Asahi Linux 虽有 AVD 硬解（V4L2 无状态接口，FFmpeg 不支持），但实测比单线程软解慢，默认用软解 | 通用 | M1 |
 | FR-AV-03 | 帧调度：用 Vulkan 的呈现等待机制（如 `VK_KHR_present_wait`）精确控制上屏时机；支持 Wayland 与 X11；合成器开启 VRR 时按帧到达上屏 | 通用 | M1 |
 | FR-AV-04 | 音频：Opus 解码；自适应音频缓冲，用变速不变调追赶，杜绝爆音；丢包隐藏；断流淡出、恢复淡入；音画同步 | 通用 | M1 |
 | FR-AV-05 | 连接前评估网络并推荐档位：网关模式由网关主动探测公网带宽，据此选择 PS5 会话的分辨率与码率；直连模式用 RTT / MTU 探测加历史会话数据 | 通用 | M1 |
@@ -287,7 +287,7 @@ flowchart LR
 
 | 档位 | 算法 | 平台 |
 |---|---|---|
-| T1 | GPU 分层块匹配运动估计 + 运动补偿合成（可用码流中的运动矢量作初值） | Vulkan 计算着色器，Intel / AMD / NVIDIA 通用，覆盖集显 |
+| T1 | GPU 分层块匹配运动估计 + 运动补偿合成（可用码流中的运动矢量作初值） | Vulkan 计算着色器，Intel / AMD / NVIDIA 通用，覆盖集显；Asahi Linux 上的 Apple GPU（Honeykrisp 驱动，Vulkan 1.4）也可用 |
 | T2 | NVIDIA 硬件光流（Optical Flow SDK，Linux 驱动支持，RTX 20 系及以上） | N 卡 |
 | T3 | 神经网络插帧（如 RIFE，MIT 协议）：低分辨率估计光流，全分辨率合成 | 高端独显 |
 
@@ -396,7 +396,7 @@ flowchart LR
 
 ### 7.7 兼容性
 
-- 客户端首发 Linux（Q3）：x86_64 与 aarch64（含 Apple Silicon 上的 Asahi Linux）；Wayland（KDE Plasma、GNOME）与 X11；Mesa（Intel / AMD）与 NVIDIA 专有驱动。不支持 Steam Deck（Q11）。
+- 客户端首发 Linux（Q3）：x86_64 与 aarch64（含 Apple Silicon 上的 Asahi Linux）；Wayland（KDE Plasma、GNOME）与 X11；Mesa（Intel / AMD，以及 Asahi 上的 Apple GPU）与 NVIDIA 专有驱动。不支持 Steam Deck（Q11）。
 - 只支持 PS5，不支持 PS4（Q8）。
 - Windows、Android、macOS、iOS 放到"后续"；Rust 核心与平台相关代码分层，便于以后移植。
 - PS5 固件更新可能改动协议：协议层独立封装，持续跟进 chiaki-ng 上游。
@@ -548,6 +548,7 @@ flowchart LR
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
+| v0.6 | 2026-11-28 | 按 M0 实测更新：Asahi 上的 AVD 硬解可用但比单线程软解慢，FR-AV-02 改为 Asahi 默认软解；T1 与兼容性范围加入 Asahi 上的 Apple GPU（Honeykrisp 驱动，Vulkan 1.4） |
 | v0.5 | 2026-11-27 | Q11 改为不支持 Steam Deck，客户端只做 Linux 桌面；去掉 gamescope 相关要求；支持范围加入 aarch64（开发机是 Apple Silicon 上的 Asahi Linux），解码增加软解回退；开始 M0 预研 |
 | v0.4 | 2026-11-27 | 确认 Q1（外网为主）、Q7（中国大陆为主）、Q8（不支持 PS4）、Q9（1080p60 足够）、Q11（Steam Deck 顺带验证），全部问题关闭。M1 改为网关 MVP，直连模式移到 M2 兜底；新增 C6 中国大陆网络环境：Peer Relay（2026-02 正式发布，走 UDP）作为首选中继、国内云服务器部署与流量成本、IPv6 与 UPnP、跨运营商场景、UDP 限速实测、Headscale、PSN 账号 ID 手动填写；FR-NET-04 扩展为网关重建 PS5 会话降档；路径识别区分直连 / Peer Relay / DERP；第 11 节改为决策记录 |
 | v0.3 | 2026-11-27 | 确认 Q3、Q10 与客户端语言：客户端先只做 Linux、用 Rust 编写，外网组网用 Tailscale。技术选型改为 Linux + Rust 栈（5.4）；删除自研打洞与中继，新增 Tailscale 集成（FR-GW-07）与中继路径识别（FR-NET-10）；加密与设备身份改由 Tailscale 提供；移动端与 Windows 相关需求移到"后续"；温控（FR-FI-07）回到 M2；M0 调整为 11 项；新增 Q11（Steam Deck） |
