@@ -60,13 +60,15 @@ struct TuneArgs {
     #[arg(long)]
     lambda: Option<f32>,
     #[arg(long)]
+    temporal_lambda: Option<f32>,
+    #[arg(long)]
     zero_bias: Option<f32>,
     #[arg(long)]
     steps: Option<i32>,
     #[arg(long)]
-    no_subpel: bool,
+    subpel: Option<u32>,
     #[arg(long)]
-    sparse: bool,
+    no_sparse: bool,
     #[arg(long)]
     no_temporal: bool,
     #[arg(long)]
@@ -74,11 +76,17 @@ struct TuneArgs {
     #[arg(long)]
     zero_prior: Option<f32>,
     #[arg(long)]
+    smooth_prior: Option<f32>,
+    #[arg(long)]
     static_limit: Option<f32>,
     #[arg(long)]
     static_texture: Option<f32>,
     #[arg(long)]
     cut_mean: Option<f32>,
+    #[arg(long)]
+    cut_hist: Option<f32>,
+    #[arg(long)]
+    cut_hist_cost: Option<f32>,
     #[arg(long)]
     cut_spike: Option<f32>,
     #[arg(long)]
@@ -97,16 +105,20 @@ impl TuneArgs {
             me_finest: self.me_finest.unwrap_or(d.me_finest),
             search: self.search.unwrap_or(d.search),
             lambda: self.lambda.unwrap_or(d.lambda),
+            temporal_lambda: self.temporal_lambda.unwrap_or(d.temporal_lambda),
             zero_bias: self.zero_bias.unwrap_or(d.zero_bias),
             steps: self.steps.unwrap_or(d.steps),
-            subpel: d.subpel && !self.no_subpel,
-            sparse: d.sparse || self.sparse,
+            subpel: self.subpel.unwrap_or(d.subpel),
+            sparse: d.sparse && !self.no_sparse,
             temporal: d.temporal && !self.no_temporal,
             sigma: self.sigma.unwrap_or(d.sigma),
             zero_prior: self.zero_prior.unwrap_or(d.zero_prior),
+            smooth_prior: self.smooth_prior.unwrap_or(d.smooth_prior),
             static_limit: self.static_limit.unwrap_or(d.static_limit),
             static_texture: self.static_texture.unwrap_or(d.static_texture),
             cut_mean: self.cut_mean.unwrap_or(d.cut_mean),
+            cut_hist: self.cut_hist.unwrap_or(d.cut_hist),
+            cut_hist_cost: self.cut_hist_cost.unwrap_or(d.cut_hist_cost),
             cut_spike: self.cut_spike.unwrap_or(d.cut_spike),
             cut_spike_min: self.cut_spike_min.unwrap_or(d.cut_spike_min),
             cut_bad_cost: self.cut_bad_cost.unwrap_or(d.cut_bad_cost),
@@ -603,7 +615,7 @@ fn write_csv(path: &Path, rows: &[Row]) -> Result<()> {
         BufWriter::new(File::create(path).with_context(|| format!("creating {}", path.display()))?);
     writeln!(
         f,
-        "frame,scene_cut,mean_cost,bad_fraction,t1_psnr_y,t1_psnr_yuv,t1_ssim_y,repeat_psnr_y,repeat_ssim_y,\
+        "frame,scene_cut,mean_cost,bad_fraction,hist_change,t1_psnr_y,t1_psnr_yuv,t1_ssim_y,repeat_psnr_y,repeat_ssim_y,\
          blend_psnr_y,blend_ssim_y,copy_ms,pyramid_ms,me_ms,splat_ms,cut_ms,synth_ms,synth_wall_ms"
     )?;
     for r in rows {
@@ -612,11 +624,12 @@ fn write_csv(path: &Path, rows: &[Row]) -> Result<()> {
         });
         writeln!(
             f,
-            "{},{},{:.3},{:.4},{:.3},{:.3},{:.5},{:.3},{:.5},{bp},{bs},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            "{},{},{:.3},{:.4},{:.4},{:.3},{:.3},{:.5},{:.3},{:.5},{bp},{bs},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
             r.frame,
             u8::from(r.synth.scene_cut),
             r.synth.mean_cost,
             r.synth.bad_fraction,
+            r.synth.hist_change,
             r.t1.psnr_y,
             r.t1.psnr_yuv,
             r.t1.ssim_y,

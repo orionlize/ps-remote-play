@@ -3,27 +3,41 @@
 // Motion-compensated synthesis. One invocation makes one 2x2 luma quad and
 // its chroma sample (NV12 layout).
 //
-// Each quad weighs five candidate vectors: the four nearest blocks of the
-// motion field and zero. A candidate's weight is its prior (bilinear position
-// within the field; a fixed prior for zero) times exp(-error / sigma), where
-// the error is how much A and B disagree along its trajectory on this quad.
-// Picking per quad rather than interpolating vectors keeps object edges
-// sharp.
+// Each quad weighs six candidate vectors: zero, the four nearest blocks of
+// the motion field, and the field interpolated at the quad. A candidate's
+// weight is its prior (bilinear position within the field for the blocks; a
+// fixed prior for zero and for the interpolated vector) times
+// exp(-error / sigma), where the error is how much A and B disagree along its
+// trajectory. Picking per quad rather than always interpolating vectors keeps
+// object edges sharp; the interpolated vector follows motion that changes
+// smoothly across a block (a fast camera turn moves the sides of the picture
+// faster than its middle), where any one block's vector leaves A and B a
+// pixel or more apart and their blend soft. Errors are measured on mip 1,
+// where one texel covers the quad: as good as the four full-resolution
+// pixels at telling the candidates apart, at a quarter of the reads.
+//
+// Weighted blending of the pictures the candidates give would also blur, so
+// the strongest candidate and those within 1.5 pixels of it are averaged as
+// vectors and sampled once; only the strongest candidate outside that
+// cluster (another object's motion, at an edge) is blended in as a picture.
+// The cluster's picture is sampled with Catmull-Rom: bilinear sampling at
+// the half-pixel offsets that t = 0.5 gives visibly softens texture.
 //
 // The zero candidate keeps overlays (HUD, text) in place over moving
 // backgrounds, but "A and B agree here without motion" is weak evidence on
 // its own: a thin moving object (text scrolling over flat sky) leaves A and B
 // showing the same background at a spot it is about to cross. So zero counts
 // fully only where the field supports it: one of the four nearest blocks is
-// static and textured (a flat block matches any vector, so its zero says
-// nothing), or, when predicting, B's own block here is static, textured and
-// well matched (one that straddles a moving object's edge may still pick
-// zero, but matches it badly, and trusting it clipped the object's leading
-// edge). There, a quad whose zero-vector error is at most `static_limit` is
-// taken as static and the zero candidate is used alone (static lock), which
-// also wins when a wrong vector matches too, as with repeating texture.
-// Elsewhere zero keeps a tenth of its prior: it still wins where it fits much
-// better, as with a small overlay over busy moving texture.
+// static and textured (a flat or dark block matches any vector about as well,
+// so its zero says nothing), or, when predicting, B's own block here is
+// static, textured and well matched (one that straddles a moving object's
+// edge may still pick zero, but matches it badly, and trusting it clipped the
+// object's leading edge). There, a quad whose zero-vector error is at most
+// `static_limit` is taken as static and the zero candidate is used alone
+// (static lock), which also wins when a wrong vector matches too, as with
+// repeating texture. Elsewhere zero keeps a tenth of its prior: it still wins
+// where it fits much better, as with a small overlay over busy moving
+// texture.
 //
 // Interpolation (t <= 1) blends A and B along the trajectory. Extrapolation
 // (t > 1) takes B moved on by (t - 1) * v, with candidates from B's field
@@ -53,13 +67,18 @@ layout(push_constant) uniform Params {
     float block;      // full-resolution pixels per field block
     float t;
     float sigma;      // weights fall by e per this much error (8-bit units)
-    float zero_prior; // prior weight of the zero vector (field priors sum to 1)
+    float zero_prior; // prior weight of the zero vector (block priors sum to 1)
+    float smooth_prior; // prior weight of the interpolated vector
     float static_limit; // static lock threshold (8-bit units)
     float static_texture; // least block texture for a static block to count
     int splat;          // non-zero: the field is B's, carried forward by claims
 } p;
 
-#define CANDIDATES 5
+// Candidates: zero, the four nearest blocks, the interpolated field.
+#define N 6
+// Vectors this close (luma pixels, either axis) to the strongest are
+// averaged with it.
+#define CLUSTER 1.5
 
 float ya(vec2 q) { return textureLod(a_y, q / p.size, 0.0).r; }
 float yb(vec2 q) { return textureLod(b_y, q / p.size, 0.0).r; }
@@ -90,21 +109,83 @@ const vec2 QUAD[4] = vec2[4](vec2(0.5, 0.5), vec2(1.5, 0.5), vec2(0.5, 1.5), vec
 ivec2 g_y0;   // top-left luma pixel of this quad
 bool g_interp;
 
-// The quad's luma along candidate v; `err` gets the mean |A - B| (8-bit units).
-vec4 quad_luma(vec2 v, out float err) {
+// Mean |A - B| over the quad's pixels along v (8-bit units).
+float quad_err(vec2 v) {
     vec2 oa = -p.t * v;
     vec2 ob = (1.0 - p.t) * v;
     float e = 0.0;
+    for (int j = 0; j < 4; j++) {
+        vec2 q = vec2(g_y0) + QUAD[j];
+        e += abs(ya(q + oa) - yb(q + ob));
+    }
+    return e * (255.0 / 4.0);
+}
+
+// |A - B| along v on mip 1, whose texel at the quad's centre covers it
+// (8-bit units).
+float quad_err1(vec2 v) {
+    vec2 q = vec2(g_y0) + 1.0;
+    float a = textureLod(a_y, (q - p.t * v) / p.size, 1.0).r;
+    float b = textureLod(b_y, (q + (1.0 - p.t) * v) / p.size, 1.0).r;
+    return abs(a - b) * 255.0;
+}
+
+// The quad's luma along v, bilinear.
+vec4 quad_luma(vec2 v) {
+    vec2 oa = -p.t * v;
+    vec2 ob = (1.0 - p.t) * v;
     vec4 l;
     for (int j = 0; j < 4; j++) {
         vec2 q = vec2(g_y0) + QUAD[j];
-        float va = ya(q + oa);
         float vb = yb(q + ob);
-        e += abs(va - vb);
-        l[j] = g_interp ? mix(va, vb, p.t) : vb;
+        l[j] = g_interp ? mix(ya(q + oa), vb, p.t) : vb;
     }
-    err = e * (255.0 / 4.0);
     return l;
+}
+
+vec4 cr_weights(float f) {
+    return vec4(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f),
+                f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
+}
+
+// The quad's luma in `s` moved by o (luma pixels), by Catmull-Rom. All four
+// pixels share the fraction of o, so their taps come from one 5x5 window,
+// read with nine gathers.
+vec4 quad_cubic(sampler2D s, vec2 o) {
+    vec2 whole = floor(o);
+    vec2 f = o - whole;
+    vec4 wx = cr_weights(f.x);
+    vec4 wy = cr_weights(f.y);
+    // Top-left texel of the window.
+    vec2 corner = vec2(g_y0) + whole - 1.0;
+    vec2 texel = 1.0 / p.size;
+    vec2 row0 = vec2(0.0); // pixels (0, 0) and (1, 0)
+    vec2 row1 = vec2(0.0); // pixels (0, 1) and (1, 1)
+    for (int r = 0; r < 3; r++) {
+        // Window rows 2r and 2r + 1, two columns per gather.
+        vec2 g = (corner + vec2(1.0, float(2 * r + 1))) * texel;
+        vec4 g0 = textureGather(s, g, 0);
+        vec4 g1 = textureGather(s, g + vec2(2.0 * texel.x, 0.0), 0);
+        vec4 g2 = textureGather(s, g + vec2(4.0 * texel.x, 0.0), 0);
+        // Gathers return (x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y).
+        vec2 top = vec2(dot(wx, vec4(g0.w, g0.z, g1.w, g1.z)), dot(wx, vec4(g0.z, g1.w, g1.z, g2.w)));
+        vec2 bot = vec2(dot(wx, vec4(g0.x, g0.y, g1.x, g1.y)), dot(wx, vec4(g0.y, g1.x, g1.y, g2.x)));
+        // Pixel row 0 takes window rows 0..3, pixel row 1 rows 1..4.
+        if (r < 2) {
+            row0 += wy[2 * r] * top + wy[2 * r + 1] * bot;
+            row1 += wy[2 * r] * bot;
+        }
+        if (r > 0) {
+            row1 += wy[2 * r - 1] * top;
+        }
+    }
+    return clamp(vec4(row0, row1), 0.0, 1.0);
+}
+
+// The quad's luma along v, sharp.
+vec4 quad_luma_cubic(vec2 v) {
+    vec4 b = quad_cubic(b_y, (1.0 - p.t) * v);
+    return g_interp ? mix(quad_cubic(a_y, -p.t * v), b, p.t) : b;
 }
 
 vec2 quad_chroma(vec2 v, vec2 cq) {
@@ -146,7 +227,8 @@ void main() {
     vec2 fr = f - vec2(b0);
     Block near[4] = Block[4](field_at(b0), field_at(b0 + ivec2(1, 0)), field_at(b0 + ivec2(0, 1)),
                              field_at(b0 + ivec2(1, 1)));
-    vec2 cand[CANDIDATES] = vec2[CANDIDATES](vec2(0.0), near[0].v, near[1].v, near[2].v, near[3].v);
+    vec2 smooth_v = mix(mix(near[0].v, near[1].v, fr.x), mix(near[2].v, near[3].v, fr.x), fr.y);
+    vec2 cand[N] = vec2[N](vec2(0.0), near[0].v, near[1].v, near[2].v, near[3].v, smooth_v);
     bool zero_supported = false;
     for (int k = 0; k < 4; k++) {
         zero_supported = zero_supported || is_static(near[k]);
@@ -159,24 +241,24 @@ void main() {
         zero_supported = zero_supported || (is_static(mine) && mine.cost <= p.static_limit);
     }
 
-    float err[CANDIDATES];
-    vec4 luma[CANDIDATES];
-    luma[0] = quad_luma(vec2(0.0), err[0]);
-    if (zero_supported && err[0] <= p.static_limit) {
-        store(c, luma[0], quad_chroma(vec2(0.0), cq));
+    if (zero_supported && quad_err(vec2(0.0)) <= p.static_limit) {
+        // Whole-pixel positions: bilinear reads them exactly.
+        store(c, quad_luma(vec2(0.0)), quad_chroma(vec2(0.0), cq));
         return;
     }
 
     // Floored so that the candidate that fits best always counts.
-    float prior[CANDIDATES] = float[CANDIDATES](
+    float prior[N] = float[N](
         zero_supported ? p.zero_prior : 0.1 * p.zero_prior,
         max((1.0 - fr.x) * (1.0 - fr.y), 0.05), max(fr.x * (1.0 - fr.y), 0.05),
-        max((1.0 - fr.x) * fr.y, 0.05), max(fr.x * fr.y, 0.05));
+        max((1.0 - fr.x) * fr.y, 0.05), max(fr.x * fr.y, 0.05), p.smooth_prior);
 
     // Neighbouring blocks often agree; a repeated vector adds its prior to
-    // the first copy instead of being fetched again.
-    bool use[CANDIDATES] = bool[CANDIDATES](true, true, true, true, true);
-    for (int k = 1; k < CANDIDATES; k++) {
+    // the first copy instead of being measured again. When predicting, the
+    // blocks are carried forward and their vectors may come from different
+    // objects, so interpolating between them is not tried.
+    bool use[N] = bool[N](true, true, true, true, true, g_interp);
+    for (int k = 1; k < N; k++) {
         for (int j = 0; j < k; j++) {
             if (use[k] && use[j] && cand[j] == cand[k]) {
                 prior[j] += prior[k];
@@ -185,32 +267,48 @@ void main() {
         }
     }
 
-    float best = err[0];
-    for (int k = 1; k < CANDIDATES; k++) {
-        if (use[k]) {
-            luma[k] = quad_luma(cand[k], err[k]);
-            best = min(best, err[k]);
-        }
+    // Errors on mip 1 when interpolating; predicting has less to go on (an
+    // edge whose motion changed shows up only at full resolution), and runs
+    // only for late frames. (Loops over the candidates have fixed bounds and
+    // index the arrays only with the loop counter, so that they stay in
+    // registers.)
+    float err[N];
+    float best = 1e30;
+    for (int k = 0; k < N; k++) {
+        err[k] = use[k] ? (g_interp ? quad_err1(cand[k]) : quad_err(cand[k])) : 1e30;
+        best = min(best, err[k]);
     }
-
-    float w[CANDIDATES];
-    float wsum = 0.0;
+    float w[N];
     float wmax = 0.0;
-    vec4 ysum = vec4(0.0);
-    for (int k = 0; k < CANDIDATES; k++) {
+    vec2 strongest = vec2(0.0);
+    for (int k = 0; k < N; k++) {
         w[k] = use[k] ? prior[k] * exp(-(err[k] - best) / p.sigma) : 0.0;
-        wsum += w[k];
-        wmax = max(wmax, w[k]);
-        ysum += w[k] * luma[k];
-    }
-    // Chroma only from candidates that matter.
-    vec2 csum = vec2(0.0);
-    float csum_w = 0.0;
-    for (int k = 0; k < CANDIDATES; k++) {
-        if (w[k] >= 0.02 * wmax) {
-            csum += w[k] * quad_chroma(cand[k], cq);
-            csum_w += w[k];
+        if (w[k] > wmax) {
+            wmax = w[k];
+            strongest = cand[k];
         }
     }
-    store(c, ysum / wsum, csum / csum_w);
+    vec2 vsum = vec2(0.0);
+    float wsum = 0.0;
+    vec2 other = vec2(0.0);
+    float wother = 0.0;
+    for (int k = 0; k < N; k++) {
+        vec2 d = abs(cand[k] - strongest);
+        if (max(d.x, d.y) <= CLUSTER) {
+            vsum += w[k] * cand[k];
+            wsum += w[k];
+        } else if (w[k] > wother) {
+            wother = w[k];
+            other = cand[k];
+        }
+    }
+    vec2 v = vsum / wsum;
+    vec4 y = wsum * quad_luma_cubic(v);
+    vec2 uv = wsum * quad_chroma(v, cq);
+    if (wother >= 0.1 * wmax) {
+        y += wother * quad_luma(other);
+        uv += wother * quad_chroma(other, cq);
+        wsum += wother;
+    }
+    store(c, y / wsum, uv / wsum);
 }

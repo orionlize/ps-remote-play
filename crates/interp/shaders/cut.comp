@@ -1,11 +1,13 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Scene-change test on the finest motion field: if even the best vectors
-// leave A and B far apart, the frames show different scenes (or a flash),
-// and synth.comp shows the nearest frame instead of a blend of the two.
-// "Far apart" is either absolute or relative to the recent average (the host
-// keeps that), because the search finds passable matches between unrelated
-// pictures in grass, foliage and other busy texture.
+// Scene-change test: if even the best vectors leave A and B far apart and
+// the two frames' brightness histograms differ, they show different scenes
+// (or a flash), and synth.comp shows the nearest frame instead of a blend of
+// the two. Fast camera turns cost as much as a cut, but keep most of the
+// histogram. Without the histogram the test needs the mean cost to be either
+// very high or high relative to the recent average (the host keeps that),
+// because the search finds passable matches between unrelated pictures in
+// grass, foliage and other busy texture.
 
 #extension GL_GOOGLE_include_directive : require
 
@@ -15,6 +17,8 @@ layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Field { Block field[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer Out { Verdict verdict; };
+layout(set = 0, binding = 2) uniform sampler2D pyr_a;
+layout(set = 0, binding = 3) uniform sampler2D pyr_b;
 
 layout(push_constant) uniform Params {
     uint count;       // blocks in the field
@@ -23,12 +27,37 @@ layout(push_constant) uniform Params {
     float bad_limit;  // ...and a scene change if this fraction is unmatched
     float spike_limit; // scene change if the mean exceeds this (from the
                        // recent average; huge when there is none yet)
+    int hist_lod;     // pyramid level the histograms are taken on
+    float hist_cost;  // scene change if the mean exceeds this and...
+    float hist_limit; // ...the histograms differ by more than this (sum of
+                      // absolute bin differences, 0 to 2)
 } p;
 
+#define BINS 32
+
 shared vec2 sums[256];
+shared uint hist_a[BINS];
+shared uint hist_b[BINS];
+
+uint bin(float luma) {
+    return min(uint(luma * (255.0 / 8.0)), uint(BINS - 1));
+}
 
 void main() {
     uint i0 = gl_LocalInvocationIndex;
+    if (i0 < uint(BINS)) {
+        hist_a[i0] = 0u;
+        hist_b[i0] = 0u;
+    }
+    barrier();
+    ivec2 size = textureSize(pyr_a, p.hist_lod);
+    uint pixels = uint(size.x * size.y);
+    for (uint i = i0; i < pixels; i += 256u) {
+        ivec2 q = ivec2(int(i) % size.x, int(i) / size.x);
+        atomicAdd(hist_a[bin(texelFetch(pyr_a, q, p.hist_lod).r)], 1u);
+        atomicAdd(hist_b[bin(texelFetch(pyr_b, q, p.hist_lod).r)], 1u);
+    }
+
     vec2 acc = vec2(0.0);
     for (uint i = i0; i < p.count; i += 256u) {
         float c = field[i].cost;
@@ -46,7 +75,13 @@ void main() {
         float n = max(float(p.count), 1.0);
         float mean = sums[0].x / n;
         float bad = sums[0].y / n;
-        bool cut = mean > p.mean_limit || mean > p.spike_limit || bad > p.bad_limit;
-        verdict = Verdict(cut ? 1u : 0u, mean, bad, 0.0);
+        uint diff = 0u;
+        for (int k = 0; k < BINS; k++) {
+            diff += uint(abs(int(hist_a[k]) - int(hist_b[k])));
+        }
+        float hist = float(diff) / float(max(pixels, 1u));
+        bool cut = mean > p.mean_limit || mean > p.spike_limit || bad > p.bad_limit ||
+                   (mean > p.hist_cost && hist > p.hist_limit);
+        verdict = Verdict(cut ? 1u : 0u, mean, bad, hist);
     }
 }

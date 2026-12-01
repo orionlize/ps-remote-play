@@ -28,32 +28,48 @@ const BLOCK: u32 = 8;
 /// Bytes per motion-field entry (`Block` in common.glsl).
 const FIELD_ENTRY: u64 = 16;
 const QUERIES: u32 = 8;
+/// Pyramid level the scene-change histograms are taken on (or the coarsest,
+/// if there are fewer): 120x68 pixels at 1080p.
+const HIST_LEVEL: u32 = 4;
 /// Scene-change history: calls needed before spikes count, and the weight
 /// of each new call in the moving average.
 const HISTORY_MIN_CALLS: u32 = 3;
 const HISTORY_WEIGHT: f32 = 0.2;
+/// Finest level on which temporal candidates pay `temporal_lambda`: a level
+/// pixel there is 16 full-resolution pixels, so straying even a few hundred
+/// pixels from the predictor costs little (finer levels use `lambda`).
+const TEMPORAL_COARSE_LEVEL: u32 = 4;
 
 /// Tuning knobs. The defaults are what docs/m0.md reports on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
-    /// Pyramid levels, full resolution included.
+    /// Pyramid levels, full resolution included. The coarsest is searched
+    /// exhaustively, so it sets how far things can move between two frames:
+    /// with 7 and `search` 4, about 250 pixels plus what the finer levels'
+    /// steps add. Small frames hold fewer levels: see [`Params::fit`].
     pub levels: u32,
-    /// Finest level searched: 2 (quarter resolution) gives a vector per
-    /// 32x32 pixels, 1 per 16x16 at about twice the search cost. On the M0
-    /// clips 2 was as good on average (better on slow pans, slightly worse
-    /// on busy motion).
+    /// Finest level searched: 1 (half resolution) gives a vector per 16x16
+    /// pixels, 2 per 32x32 at about two thirds of the time (3.4 against
+    /// 4.6 ms at 1080p on the M0 machine), a little blurrier where motion
+    /// varies across the picture (docs/m0.md).
     pub me_finest: u32,
     /// Exhaustive search radius on the coarsest level, in its pixels.
     pub search: i32,
     /// Smoothness: cost per level pixel of distance from the coarse predictor.
     pub lambda: f32,
+    /// The same for the previous call's vectors on levels 4 and coarser, so
+    /// that a wrong vector found once is not passed on from call to call.
+    pub temporal_lambda: f32,
     /// Cost bonus of the zero vector (8-bit units), so static areas stay put.
     pub zero_bias: f32,
     /// Most whole-pixel diamond search steps per level.
     pub steps: i32,
-    /// Refine vectors on the finest level to a quarter of its pixel.
-    pub subpel: bool,
-    /// Finest level: block costs from a checkerboard of half the pixels.
+    /// Sub-pixel refinement on the finest level: steps of half, quarter,
+    /// eighth... of its pixel, this many. Half a full-resolution pixel is
+    /// enough: 2 with `me_finest` 1, 3 with `me_finest` 2.
+    pub subpel: u32,
+    /// Finest level: block costs from a checkerboard of half the pixels
+    /// (as good with `me_finest` 1, and 10% faster).
     pub sparse: bool,
     /// Use the previous call's motion field as candidates.
     pub temporal: bool,
@@ -61,6 +77,8 @@ pub struct Params {
     pub sigma: f32,
     /// Synthesis: prior weight of the zero vector (the field's priors sum to 1).
     pub zero_prior: f32,
+    /// Synthesis: prior weight of the field interpolated at each quad.
+    pub smooth_prior: f32,
     /// Synthesis: a 2x2 quad whose zero-vector error (mean |A - B|, 8-bit
     /// units) is at most this is taken as static, where the field supports
     /// that (when predicting, B's own block there does if its cost is at
@@ -71,6 +89,12 @@ pub struct Params {
     pub static_texture: f32,
     /// Scene change if the mean block cost (8-bit units) exceeds this...
     pub cut_mean: f32,
+    /// ...or exceeds `cut_hist_cost` while the luma histograms of the two
+    /// frames differ by more than `cut_hist` (sum of absolute differences of
+    /// the bin fractions, 0 to 2: a fast camera turn stays under 0.55, cuts
+    /// and flashes go over 0.6)...
+    pub cut_hist: f32,
+    pub cut_hist_cost: f32,
     /// ...or exceeds both `cut_spike` times its recent average and
     /// `cut_spike_min` (after a few calls without a scene change)...
     pub cut_spike: f32,
@@ -84,25 +108,52 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Params {
-            levels: 6,
-            me_finest: 2,
+            levels: 7,
+            me_finest: 1,
             search: 4,
             lambda: 0.5,
+            temporal_lambda: 1.0,
             zero_bias: 0.5,
             steps: 3,
-            subpel: true,
-            sparse: false,
+            subpel: 2,
+            sparse: true,
             temporal: true,
             sigma: 3.0,
             zero_prior: 0.25,
+            smooth_prior: 4.0,
             static_limit: 2.0,
-            static_texture: 3.0,
-            cut_mean: 12.0,
+            static_texture: 8.0,
+            cut_mean: 16.0,
+            cut_hist: 0.6,
+            cut_hist_cost: 6.0,
             cut_spike: 4.0,
             cut_spike_min: 4.0,
             cut_bad_cost: 32.0,
             cut_bad_fraction: 0.6,
         }
+    }
+}
+
+impl Params {
+    /// The cheaper search for slower GPUs (FR-FI-06): a vector per 32x32
+    /// pixels, about three quarters of the default's time.
+    pub fn light() -> Params {
+        Params {
+            me_finest: 2,
+            subpel: 3,
+            sparse: false,
+            ..Params::default()
+        }
+    }
+
+    /// These parameters with no more pyramid levels than `width` x `height`
+    /// frames hold (the coarsest must fit a motion block, so 360p gets 6).
+    pub fn fit(mut self, width: u32, height: u32) -> Params {
+        while self.levels > 2 && width.min(height) >> (self.levels - 1) < BLOCK {
+            self.levels -= 1;
+        }
+        self.me_finest = self.me_finest.min(self.levels - 1);
+        self
     }
 }
 
@@ -132,6 +183,8 @@ pub struct SynthStats {
     pub mean_cost: f32,
     /// Fraction of blocks over `cut_bad_cost`.
     pub bad_fraction: f32,
+    /// How much the luma histograms of A and B differ (see `cut_hist`).
+    pub hist_change: f32,
 }
 
 impl SynthStats {
@@ -160,6 +213,7 @@ struct MePc {
     scale: f32,
     t: f32,
     lambda: f32,
+    temporal_lambda: f32,
     zero_bias: f32,
     search: i32,
     subpel: i32,
@@ -183,6 +237,9 @@ struct CutPc {
     bad_cost: f32,
     bad_limit: f32,
     spike_limit: f32,
+    hist_lod: i32,
+    hist_cost: f32,
+    hist_limit: f32,
 }
 
 #[repr(C)]
@@ -194,6 +251,7 @@ struct SynthPc {
     t: f32,
     sigma: f32,
     zero_prior: f32,
+    smooth_prior: f32,
     static_limit: f32,
     static_texture: f32,
     splat: i32,
@@ -202,10 +260,10 @@ struct SynthPc {
 // Layouts must match the push_constant blocks (all members 4 bytes, vec2s
 // first, so there is no padding on either side).
 const _: () = assert!(size_of::<DownPc>() == 16);
-const _: () = assert!(size_of::<MePc>() == 76);
+const _: () = assert!(size_of::<MePc>() == 80);
 const _: () = assert!(size_of::<SplatPc>() == 16);
-const _: () = assert!(size_of::<CutPc>() == 20);
-const _: () = assert!(size_of::<SynthPc>() == 44);
+const _: () = assert!(size_of::<CutPc>() == 32);
+const _: () = assert!(size_of::<SynthPc>() == 48);
 
 fn bytes<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: only used on the padding-free #[repr(C)] structs above.
@@ -568,6 +626,63 @@ pub struct T1 {
 // &mut self; the Vulkan handles may be used from any thread.
 unsafe impl Send for T1 {}
 
+fn check_params(width: u32, height: u32, params: &Params) -> Result<()> {
+    ensure!((2..=8).contains(&params.levels), "levels must be 2..=8");
+    ensure!(
+        params.me_finest < params.levels,
+        "me_finest must be below levels"
+    );
+    ensure!(
+        width.min(height) >> (params.levels - 1) >= BLOCK,
+        "{} pyramid levels are too many for {width}x{height}",
+        params.levels
+    );
+    ensure!(
+        params.search >= 0 && params.steps >= 0 && params.subpel <= 4 && params.sigma > 0.0,
+        "bad search, steps, subpel or sigma"
+    );
+    Ok(())
+}
+
+/// The motion fields of the levels searched (finest first), the previous
+/// call's finest field and the claims buffer.
+fn field_buffers(
+    o: &mut Owned,
+    width: u32,
+    height: u32,
+    params: &Params,
+) -> Result<(Vec<Field>, Field, Buf)> {
+    let grid = |l: u32| {
+        let w = (width >> l).max(1);
+        let h = (height >> l).max(1);
+        [w.div_ceil(BLOCK), h.div_ceil(BLOCK)]
+    };
+    let g = grid(params.me_finest);
+    ensure!(
+        g[0] * g[1] < 0xffff,
+        "too many motion blocks ({}x{}); raise me_finest",
+        g[0],
+        g[1]
+    );
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut fields = Vec::new();
+    for l in params.me_finest..params.levels {
+        let g = grid(l);
+        let buf = o.buffer(u64::from(g[0] * g[1]) * FIELD_ENTRY, usage, false)?;
+        fields.push(Field { buf, grid: g });
+    }
+    let prev = Field {
+        buf: o.buffer(u64::from(g[0] * g[1]) * FIELD_ENTRY, usage, false)?,
+        grid: g,
+    };
+    let claims = o.buffer(
+        u64::from(g[0] * g[1]) * 4,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+    )?;
+    Ok((fields, prev, claims))
+}
+
 impl T1 {
     /// Sets up for `width` x `height` frames with `slots` source frame slots.
     pub fn new(gpu: Arc<Gpu>, width: u32, height: u32, slots: usize, params: Params) -> Result<T1> {
@@ -575,21 +690,8 @@ impl T1 {
             width % 2 == 0 && height % 2 == 0 && width >= 64 && height >= 64,
             "frame size must be even and at least 64x64, got {width}x{height}"
         );
-        ensure!((2..=8).contains(&params.levels), "levels must be 2..=8");
-        ensure!(
-            params.me_finest < params.levels,
-            "me_finest must be below levels"
-        );
-        ensure!(
-            width.min(height) >> (params.levels - 1) >= BLOCK,
-            "{} pyramid levels are too many for {width}x{height}",
-            params.levels
-        );
+        check_params(width, height, &params)?;
         ensure!(slots >= 2, "need at least two frame slots");
-        ensure!(
-            params.search >= 0 && params.steps >= 0 && params.sigma > 0.0,
-            "bad search, steps or sigma"
-        );
 
         let mut o = Owned::new(gpu)?;
         let luma_usage = vk::ImageUsageFlags::SAMPLED
@@ -635,39 +737,8 @@ impl T1 {
         let out_uv = o.image(width / 2, height / 2, vk::Format::R8G8_UNORM, 1, out_usage)?;
         let out_uv_view = o.view(out_uv, vk::Format::R8G8_UNORM, 0, 1)?;
 
-        let grid = |l: u32| {
-            let w = (width >> l).max(1);
-            let h = (height >> l).max(1);
-            [w.div_ceil(BLOCK), h.div_ceil(BLOCK)]
-        };
-        let mut fields = Vec::new();
-        for l in params.me_finest..params.levels {
-            let g = grid(l);
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
-            let buf = o.buffer(u64::from(g[0] * g[1]) * FIELD_ENTRY, usage, false)?;
-            fields.push(Field { buf, grid: g });
-        }
-        let g = fields[0].grid;
-        let prev = Field {
-            buf: o.buffer(
-                u64::from(g[0] * g[1]) * FIELD_ENTRY,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
-                false,
-            )?,
-            grid: g,
-        };
+        let (fields, prev, claims) = field_buffers(&mut o, width, height, &params)?;
         let verdict = o.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
-        ensure!(
-            g[0] * g[1] < 0xffff,
-            "too many motion blocks ({}x{}); raise me_finest",
-            g[0],
-            g[1]
-        );
-        let claims = o.buffer(
-            u64::from(g[0] * g[1]) * 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-            false,
-        )?;
         let frame_bytes = Frame::size(width, height) as u64;
         let staging = o.buffer(frame_bytes, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
         let readback = o.buffer(frame_bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?;
@@ -697,7 +768,12 @@ impl T1 {
         )?;
         let cut = o.pipe(
             CUT_SPV,
-            &[D::STORAGE_BUFFER, D::STORAGE_BUFFER],
+            &[
+                D::STORAGE_BUFFER,
+                D::STORAGE_BUFFER,
+                D::COMBINED_IMAGE_SAMPLER,
+                D::COMBINED_IMAGE_SAMPLER,
+            ],
             size_of::<CutPc>() as u32,
         )?;
         let synth = o.pipe(
@@ -759,6 +835,31 @@ impl T1 {
 
     pub fn params(&self) -> &Params {
         &self.params
+    }
+
+    /// Switches to other parameters, keeping the frames uploaded so far: a
+    /// slower GPU can drop to a cheaper search mid-stream. Only the number of
+    /// pyramid levels is fixed at creation. (A changed `me_finest` gets new
+    /// motion fields; the old ones are freed with T1.)
+    pub fn set_params(&mut self, params: Params) -> Result<()> {
+        ensure!(
+            params.levels == self.params.levels,
+            "levels are fixed at creation"
+        );
+        check_params(self.width, self.height, &params)?;
+        if params.me_finest != self.params.me_finest {
+            let (fields, prev, claims) =
+                field_buffers(&mut self.owned, self.width, self.height, &params)?;
+            self.fields = fields;
+            self.prev = prev;
+            self.claims = claims;
+            self.has_prev = false;
+            // Costs on another level aren't comparable.
+            self.cost_history = 0.0;
+            self.history_calls = 0;
+        }
+        self.params = params;
+        Ok(())
     }
 
     /// Number of source frame slots.
@@ -1012,11 +1113,16 @@ impl T1 {
                 scale: (1u32 << level) as f32,
                 t: if extrap { 1.0 } else { t },
                 lambda: p.lambda,
+                temporal_lambda: if level >= TEMPORAL_COARSE_LEVEL {
+                    p.temporal_lambda
+                } else {
+                    p.lambda
+                },
                 // Coarse levels have little texture left, so a bias there
                 // would pin slow-looking motion to zero for good.
                 zero_bias: if i == 0 { p.zero_bias } else { 0.0 },
                 search: p.search,
-                subpel: i32::from(p.subpel && i == 0),
+                subpel: if i == 0 { p.subpel as i32 } else { 0 },
                 sparse: i32::from(p.sparse && i == 0),
                 steps: p.steps,
             };
@@ -1088,10 +1194,15 @@ impl T1 {
             } else {
                 f32::MAX
             },
+            hist_lod: HIST_LEVEL.min(p.levels - 1) as i32,
+            hist_cost: p.cut_hist_cost,
+            hist_limit: p.cut_hist,
         };
         let binds = [
             Bind::Buffer(finest.buf.buffer),
             Bind::Buffer(self.verdict.buffer),
+            Bind::Sampled(self.slots[a].pyramid),
+            Bind::Sampled(self.slots[b].pyramid),
         ];
         self.dispatch(cmd, &self.cut, &binds, bytes(&pc), [1, 1]);
         self.timestamp(cmd, 3);
@@ -1104,6 +1215,7 @@ impl T1 {
             t,
             sigma: p.sigma,
             zero_prior: p.zero_prior,
+            smooth_prior: p.smooth_prior,
             static_limit: p.static_limit,
             static_texture: p.static_texture,
             splat: i32::from(extrap),
@@ -1214,6 +1326,7 @@ impl T1 {
             scene_cut: verdict[0] != 0,
             mean_cost: f32::from_bits(verdict[1]),
             bad_fraction: f32::from_bits(verdict[2]),
+            hist_change: f32::from_bits(verdict[3]),
         };
         if !stats.scene_cut && stats.mean_cost.is_finite() {
             self.cost_history = if self.history_calls == 0 {

@@ -23,7 +23,7 @@ struct Verdict {
     uint cut;
     float mean_cost;
     float bad_fraction;
-    float pad;
+    float hist_change;
 };
 
 #endif

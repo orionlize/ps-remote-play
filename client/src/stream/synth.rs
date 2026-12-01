@@ -60,6 +60,12 @@ const MAX_GAP: u64 = 3;
 const GRACE: Duration = Duration::from_millis(2);
 /// What making a picture is taken to cost until it has been measured.
 const FIRST_GUESS: Duration = Duration::from_millis(5);
+/// GPU time per made picture (moving average, ms) over which T1 drops to
+/// its cheaper search for good: 30% of a frame on the client's 60 Hz screen
+/// (FR-FI-06, `DISPLAY_HZ`).
+const T1_BUDGET_MS: f64 = 5.0;
+/// Pictures made before that average counts.
+const T1_SETTLE: u32 = 30;
 
 /// When the console's pictures are due: the jitter buffer.
 pub trait Clock {
@@ -376,6 +382,13 @@ pub struct T1Maker {
     next: usize,
     /// The newest picture's colour range and matrix.
     look: (bool, Matrix),
+    /// T1 runs its cheaper search ([`Params::light`]): making took longer
+    /// than `budget_ms`.
+    light: bool,
+    budget_ms: f64,
+    /// GPU time per made picture, moving average (ms), and pictures made.
+    gpu_ms: f64,
+    made: u32,
 }
 
 impl T1Maker {
@@ -388,6 +401,10 @@ impl T1Maker {
             slots: [None; 2],
             next: 0,
             look: (false, Matrix::Bt709),
+            light: false,
+            budget_ms: T1_BUDGET_MS,
+            gpu_ms: 0.0,
+            made: 0,
         };
         if let Some((w, h)) = size {
             m.ready(w, h)?;
@@ -404,7 +421,13 @@ impl T1Maker {
         if self.t1.as_ref().is_none_or(|(_, size)| *size != (width, height)) {
             self.t1 = None;
             self.slots = [None; 2];
-            let t1 = T1::new(self.gpu.clone(), width, height, 2, Params::default())?;
+            let params = if self.light {
+                Params::light()
+            } else {
+                Params::default()
+            };
+            let params = params.fit(width, height);
+            let t1 = T1::new(self.gpu.clone(), width, height, 2, params)?;
             self.t1 = Some((t1, (width, height)));
         }
         Ok(&mut self.t1.as_mut().unwrap().0)
@@ -440,7 +463,27 @@ impl Maker for T1Maker {
         out.y.resize(n, 0);
         out.u.resize(n / 4, 0);
         out.v.resize(n / 4, 0);
-        t1.synthesize_planes(a, b, t, Some([&mut out.y, &mut out.u, &mut out.v]))?;
+        let stats = t1.synthesize_planes(a, b, t, Some([&mut out.y, &mut out.u, &mut out.v]))?;
+        let ms = if stats.gpu_ms() > 0.0 {
+            stats.gpu_ms()
+        } else {
+            stats.wall_ms
+        };
+        self.gpu_ms = if self.made == 0 {
+            ms
+        } else {
+            0.9 * self.gpu_ms + 0.1 * ms
+        };
+        self.made = self.made.saturating_add(1);
+        if !self.light && self.made >= T1_SETTLE && self.gpu_ms > self.budget_ms {
+            t1.set_params(Params::light().fit(*width, *height))?;
+            self.light = true;
+            log::info!(
+                "T1 took {:.1} ms a picture, over the {} ms budget: cheaper search from now on",
+                self.gpu_ms,
+                self.budget_ms
+            );
+        }
         Ok(())
     }
 }
@@ -662,23 +705,8 @@ mod tests {
             eprintln!("no GPU for T1: {e:#}");
             return;
         }
-        // The smallest T1 takes: its coarsest level needs a block.
-        let (w, h) = (320usize, 256usize);
+        let (w, h) = (SQUARE_W, SQUARE_H);
         let mut m = T1Maker::new(Some((w as u32, h as u32))).unwrap();
-        // A bright square moving 8 pixels right per picture.
-        let square = |seq: u64, x0: usize| {
-            let mut f = Frame::empty();
-            (f.seq, f.width, f.height) = (seq, w as u32, h as u32);
-            f.y = vec![16; w * h];
-            f.u = vec![128; w * h / 4];
-            f.v = vec![128; w * h / 4];
-            for y in 96..160 {
-                for x in x0..x0 + 64 {
-                    f.y[y * w + x] = 235;
-                }
-            }
-            f
-        };
         m.keep(1, &square(1, 96)).unwrap();
         m.keep(2, &square(2, 104)).unwrap();
         let mut out = Frame::empty();
@@ -694,5 +722,50 @@ mod tests {
         m.make(2, 3, 2.0, &mut out).unwrap();
         let row = &out.y[128 * w..129 * w];
         assert!(row[118] < 60 && row[122] > 200, "{:?}", &row[114..128]);
+    }
+
+    #[test]
+    fn slow_t1_drops_to_the_cheaper_search() {
+        if let Err(e) = Gpu::new() {
+            eprintln!("no GPU for T1: {e:#}");
+            return;
+        }
+        let w = SQUARE_W;
+        let mut m = T1Maker::new(Some((w as u32, SQUARE_H as u32))).unwrap();
+        // Any time is too long.
+        m.budget_ms = 0.0;
+        m.keep(1, &square(1, 96)).unwrap();
+        m.keep(2, &square(2, 104)).unwrap();
+        let mut out = Frame::empty();
+        for _ in 0..T1_SETTLE {
+            assert!(!m.light);
+            m.make(1, 2, 0.5, &mut out).unwrap();
+        }
+        assert!(m.light);
+        // The kept pictures are still there, and still make the right one.
+        m.make(1, 2, 0.5, &mut out).unwrap();
+        let row = &out.y[128 * w..129 * w];
+        assert!(row[98] < 60 && row[102] > 200, "{:?}", &row[94..108]);
+    }
+
+    /// Small: T1 fits its pyramid to the size.
+    const SQUARE_W: usize = 320;
+    const SQUARE_H: usize = 256;
+
+    /// A bright square on dark ground, its left edge at `x0`: 8 pixels further
+    /// right each picture makes it move.
+    fn square(seq: u64, x0: usize) -> Frame {
+        let (w, h) = (SQUARE_W, SQUARE_H);
+        let mut f = Frame::empty();
+        (f.seq, f.width, f.height) = (seq, w as u32, h as u32);
+        f.y = vec![16; w * h];
+        f.u = vec![128; w * h / 4];
+        f.v = vec![128; w * h / 4];
+        for y in 96..160 {
+            for x in x0..x0 + 64 {
+                f.y[y * w + x] = 235;
+            }
+        }
+        f
     }
 }

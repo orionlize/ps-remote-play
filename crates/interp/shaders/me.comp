@@ -12,7 +12,13 @@
 // Candidates: the four nearest blocks of the next coarser level, the zero
 // vector and the previous call's field (temporal), or an exhaustive search
 // on the coarsest level; then a small diamond search around the best, and
-// optionally half and quarter level-pixel steps.
+// optionally half, quarter and eighth level-pixel steps.
+//
+// Temporal candidates can pay a higher smoothness cost than the rest. A
+// wrong vector that matches dark to dark "through" the background, found
+// once (say where something swings into view), would otherwise be passed
+// on from call to call at the coarse levels, where straying far from the
+// predictor costs little.
 //
 // A workgroup of 32 invocations searches one 8x8 block, each invocation
 // taking two horizontally adjacent pixels, or with `sparse` set only one of
@@ -47,9 +53,10 @@ layout(push_constant) uniform Params {
     float scale;       // full-resolution pixels per pixel of this level
     float t;
     float lambda;      // cost per level pixel of distance from the predictor
+    float temporal_lambda; // the same for the previous call's vectors
     float zero_bias;   // cost bonus of the zero vector
     int search;        // exhaustive search radius on the coarsest level, level pixels
-    int subpel;        // non-zero: refine down to a quarter level pixel
+    int subpel;        // sub-pixel steps, each half the last (3: an eighth of a level pixel)
     int sparse;        // non-zero: costs from a checkerboard of the block's pixels
     int steps;         // most whole-pixel diamond steps
 } p;
@@ -98,13 +105,22 @@ vec2 g_best;
 float g_best_cost;
 float g_best_sad;
 
-// Scores four candidates and keeps the cheapest.
-void try4(vec2 c0, vec2 c1, vec2 c2, vec2 c3) {
+// Scores four candidates and keeps the cheapest; `lambda` is the cost per
+// level pixel of their distance from the predictor.
+void try4(vec2 c0, vec2 c1, vec2 c2, vec2 c3, float lambda) {
     vec4 d = vec4(0.0);
-    for (int i = 0; i < 2; i++) {
-        if (g_valid[i]) {
-            d += vec4(trajectory_diff(g_q[i], c0), trajectory_diff(g_q[i], c1),
-                      trajectory_diff(g_q[i], c2), trajectory_diff(g_q[i], c3));
+    if (p.sparse != 0) {
+        // One pixel per invocation, so half the texture instructions.
+        if (g_valid[0]) {
+            d = vec4(trajectory_diff(g_q[0], c0), trajectory_diff(g_q[0], c1),
+                     trajectory_diff(g_q[0], c2), trajectory_diff(g_q[0], c3));
+        }
+    } else {
+        for (int i = 0; i < 2; i++) {
+            if (g_valid[i]) {
+                d += vec4(trajectory_diff(g_q[i], c0), trajectory_diff(g_q[i], c1),
+                          trajectory_diff(g_q[i], c2), trajectory_diff(g_q[i], c3));
+            }
         }
     }
     vec4 sad = block_sum(d) * g_norm;
@@ -115,7 +131,7 @@ void try4(vec2 c0, vec2 c1, vec2 c2, vec2 c3) {
         // along with the background behind it (or to an alias of the motion
         // when its texture repeats).
         vec2 dv = abs(c[i] - g_pred) / p.scale;
-        float cost = c[i] == vec2(0.0) ? sad[i] - p.zero_bias : sad[i] + p.lambda * (dv.x + dv.y);
+        float cost = c[i] == vec2(0.0) ? sad[i] - p.zero_bias : sad[i] + lambda * (dv.x + dv.y);
         if (cost < g_best_cost) {
             g_best_cost = cost;
             g_best_sad = sad[i];
@@ -130,7 +146,7 @@ void try4(vec2 c0, vec2 c1, vec2 c2, vec2 c3) {
 bool refine(float step) {
     float s = step * p.scale;
     vec2 b = g_best;
-    try4(b + vec2(-s, 0.0), b + vec2(s, 0.0), b + vec2(0.0, -s), b + vec2(0.0, s));
+    try4(b + vec2(-s, 0.0), b + vec2(s, 0.0), b + vec2(0.0, -s), b + vec2(0.0, s), p.lambda);
     return g_best != b;
 }
 
@@ -151,9 +167,10 @@ void main() {
     int row = int(lane) / (BLOCK / 2);
     int col = int(lane) % (BLOCK / 2) * 2;
     for (int i = 0; i < 2; i++) {
-        g_q[i] = vec2(corner + ivec2(col + i, row)) + 0.5;
-        bool sampled = p.sparse == 0 || i == (row & 1);
-        g_valid[i] = sampled && all(lessThan(g_q[i], p.level_size));
+        // Sparse: the checkerboard pixel of the pair comes first, alone.
+        int x = p.sparse != 0 ? (i + row) & 1 : i;
+        g_q[i] = vec2(corner + ivec2(col + x, row)) + 0.5;
+        g_valid[i] = (p.sparse == 0 || i == 0) && all(lessThan(g_q[i], p.level_size));
     }
     // Texture of B here: mean |horizontal| + |vertical| luma step.
     vec2 grad = vec2(0.0);
@@ -184,7 +201,7 @@ void main() {
         ivec2 away = ivec2((b.x & 1) == 1 ? 1 : -1, (b.y & 1) == 1 ? 1 : -1);
         g_pred = coarse_v(parent);
         try4(g_pred, coarse_v(parent + ivec2(away.x, 0)), coarse_v(parent + ivec2(0, away.y)),
-             coarse_v(parent + away));
+             coarse_v(parent + away), p.lambda);
     } else {
         g_pred = temporal;
         int r = p.search;
@@ -193,19 +210,21 @@ void main() {
         for (int i = 0; i < n; i += 4) {
             ivec4 j = min(ivec4(i, i + 1, i + 2, i + 3), ivec4(n - 1));
             try4(vec2(j.x % w - r, j.x / w - r) * p.scale, vec2(j.y % w - r, j.y / w - r) * p.scale,
-                 vec2(j.z % w - r, j.z / w - r) * p.scale, vec2(j.w % w - r, j.w / w - r) * p.scale);
+                 vec2(j.z % w - r, j.z / w - r) * p.scale, vec2(j.w % w - r, j.w / w - r) * p.scale,
+                 p.lambda);
         }
     }
-    try4(vec2(0.0), temporal, temporal_x, temporal_y);
+    try4(vec2(0.0), temporal, temporal_x, temporal_y, p.temporal_lambda);
 
     for (int i = 0; i < p.steps; i++) {
         if (!refine(1.0)) {
             break;
         }
     }
-    if (p.subpel != 0) {
-        refine(0.5);
-        refine(0.25);
+    float step = 0.5;
+    for (int i = 0; i < p.subpel; i++) {
+        refine(step);
+        step *= 0.5;
     }
 
     if (gl_LocalInvocationIndex == 0u) {

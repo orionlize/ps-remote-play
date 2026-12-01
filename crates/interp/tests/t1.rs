@@ -122,18 +122,26 @@ fn translation() {
     let Some(gpu) = gpu() else { return };
     let variants = [
         params(),
+        // The lighter search: a vector per 32x32 pixels.
         Params {
-            me_finest: 1,
+            me_finest: 2,
+            subpel: 3,
+            sparse: false,
             ..params()
         },
         Params {
-            me_finest: 1,
-            sparse: true,
+            sparse: false,
             ..params()
         },
         Params {
-            subpel: false,
+            subpel: 0,
             temporal: false,
+            ..params()
+        },
+        // The most levels these frames hold: the coarsest (level 4) gives
+        // the second call's temporal candidates `temporal_lambda`.
+        Params {
+            levels: 5,
             ..params()
         },
     ];
@@ -300,6 +308,78 @@ fn scene_cut_shows_the_nearest_frame() {
             "t {t}: not the nearest frame"
         );
     }
+    check_validation();
+}
+
+#[test]
+fn brightness_jump_is_a_scene_cut() {
+    // A flash: the same picture, much brighter. Only the histogram test is
+    // left on (no absolute limit, no history yet for a spike), so it alone
+    // has to catch it, and a plain pan must not trip it.
+    let Some(gpu) = gpu() else { return };
+    let p = Params {
+        cut_mean: 1000.0,
+        cut_bad_fraction: 2.0,
+        ..params()
+    };
+    let mut t1 = T1::new(gpu, W, H, 2, p).unwrap();
+    let d = (8.0, -4.0);
+    t1.upload(0, &moving(0.0, d, 1)).unwrap();
+    t1.upload(1, &moving(1.0, d, 1)).unwrap();
+    let stats = t1.synthesize(0, 1, 0.5, None).unwrap();
+    assert!(
+        !stats.scene_cut && stats.hist_change < 0.2,
+        "pan: {stats:?}"
+    );
+    let mut flash = moving(1.0, d, 1);
+    for y in flash.y_mut() {
+        *y = y.saturating_add(90);
+    }
+    t1.upload(1, &flash).unwrap();
+    let stats = t1.synthesize(0, 1, 0.5, None).unwrap();
+    assert!(
+        stats.scene_cut && stats.hist_change > 0.6,
+        "flash: {stats:?}"
+    );
+    check_validation();
+}
+
+#[test]
+fn switching_parameters_keeps_the_frames() {
+    let Some(gpu) = gpu() else { return };
+    let mut t1 = T1::new(gpu, W, H, 2, params()).unwrap();
+    let d = (8.0, -4.0);
+    t1.upload(0, &moving(0.0, d, 1)).unwrap();
+    t1.upload(1, &moving(1.0, d, 1)).unwrap();
+    t1.synthesize(0, 1, 0.5, None).unwrap();
+    let light = Params {
+        levels: params().levels,
+        ..Params::light()
+    };
+    assert!(
+        t1.set_params(Params { levels: 3, ..light }).is_err(),
+        "levels are fixed"
+    );
+    t1.set_params(light).unwrap();
+    let mut out = Frame::new(W, H);
+    t1.synthesize(0, 1, 0.5, Some(&mut out)).unwrap();
+    let e = luma_error(&out, &moving(0.5, d, 1), (24, 24, W - 24, H - 24));
+    assert!(e < 1.0, "luma error {e:.2} after switching");
+    check_validation();
+}
+
+#[test]
+fn params_fit_the_frame_size() {
+    let d = Params::default();
+    assert_eq!(d.fit(1920, 1080), d);
+    let small = d.fit(640, 360);
+    assert_eq!((small.levels, small.me_finest), (d.levels - 1, d.me_finest));
+    let Some(gpu) = gpu() else { return };
+    assert!(
+        T1::new(gpu.clone(), 640, 360, 2, d).is_err(),
+        "too many levels"
+    );
+    T1::new(gpu, 640, 360, 2, small).unwrap();
     check_validation();
 }
 
