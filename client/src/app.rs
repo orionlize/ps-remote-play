@@ -20,6 +20,8 @@ use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::{IconName, IndexPath, WindowExt as _, h_flex, v_flex};
 
+use gwproto::api::{ConsoleInfo, Request};
+
 use crate::backend::{self, Backend};
 use crate::model::*;
 use crate::stream::{self, Stream, StreamEvent, StreamRequest, StreamStats};
@@ -51,6 +53,13 @@ pub enum Screen {
 }
 
 pub type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
+
+/// What a rediscovery found: on the home network, or the named gateway's
+/// list.
+enum Discovered {
+    Lan(anyhow::Result<Vec<Found>>),
+    Gateway(String, anyhow::Result<Vec<ConsoleInfo>>),
+}
 
 /// The executor's clock: real time when running, simulated in tests.
 pub fn now(cx: &gpui::App) -> Instant {
@@ -122,8 +131,8 @@ impl Drop for Connect {
 
 /// The stream's link to the gateway, by the requirements' interruption
 /// levels: a short break freezes the picture (L3), a long one has the gateway
-/// hold the session while we reconnect (L4). Until the stream pipeline and
-/// the gateway are wired in, nothing but the tests leaves `Playing`.
+/// hold the session while we reconnect (L4). A direct stream has no gateway
+/// to hold it, so it stays `Playing` until it ends.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Link {
     Playing,
@@ -146,12 +155,14 @@ pub enum Link {
 
 /// The reconnect panel replaces the badge after this long (L3 → L4).
 pub const PANEL_AFTER: Duration = Duration::from_secs(3);
-/// Stand-ins for the gateway's answers, until there is one: resuming with
-/// the session token (FR-INT-06: within 1 s), a new session after the old
-/// one expired, and ending another device's stream before taking over.
-const RESUME_TAKES: Duration = Duration::from_millis(1200);
-const RECONNECT_TAKES: Duration = Duration::from_secs(2);
-const TAKEOVER_TAKES: Duration = Duration::from_millis(800);
+/// After 立即重试, how long the gateway has to answer before the break
+/// shows again (the link keeps trying either way).
+const RESUME_WAIT: Duration = Duration::from_secs(5);
+/// The gateway's console list again this often on the main pages: sessions
+/// start, end and count down.
+const GATEWAY_REFRESH: Duration = Duration::from_secs(5);
+/// Notes over the picture (a step down, a rebuild) stay this long.
+const NOTE_FOR: Duration = Duration::from_secs(6);
 
 pub struct Session {
     pub host: usize,
@@ -221,8 +232,8 @@ pub struct Busy {
     pub recheck: bool,
     pub waking: Option<usize>,
     pub tailscale: bool,
-    /// Taking a console over from another device.
-    pub taking: Option<(usize, Instant)>,
+    /// Asking a gateway who it is.
+    pub gateway: bool,
 }
 
 pub struct Inputs {
@@ -246,8 +257,24 @@ pub struct Inputs {
 pub struct AppView {
     pub backend: Arc<dyn Backend>,
     pub screen: Screen,
-    /// None until the gateway exists (M1); the tests set one.
+    /// The home gateway, once connected; without one, consoles are streamed
+    /// straight from the home network.
     pub gateway: Option<Gateway>,
+    /// The gateway saved from last time, while it doesn't answer, and why.
+    pub gateway_down: Option<(String, SharedString)>,
+    /// The gateway's last console list, and when it came.
+    gateway_consoles: Vec<ConsoleInfo>,
+    gateway_at: Option<Instant>,
+    /// Its last refresh failed (said once, not every few seconds).
+    gateway_failing: bool,
+    /// This computer, as the gateway knows it.
+    device_id: String,
+    /// The next connect to this host takes the console over.
+    take_over: Option<usize>,
+    /// A step down the gateway suggested, for the stream menu.
+    pub downgrade: Option<String>,
+    /// A note over the picture, until then.
+    hud_note: Option<(String, Instant)>,
     pub tailscale: Tailscale,
     pub devices: Vec<TsDevice>,
     /// The pairings on this computer.
@@ -529,12 +556,12 @@ impl AppView {
         subscriptions.push(cx.subscribe_in(
             &inputs.gateway_addr,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change if this.gateway_error.is_some() => {
                     this.gateway_error = None;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => this.connect_manual_gateway(cx),
+                InputEvent::PressEnter { .. } => this.connect_manual_gateway(window, cx),
                 _ => {}
             },
         ));
@@ -577,13 +604,28 @@ impl AppView {
             Some("report") => Screen::Report,
             _ => Screen::Main(Page::Hosts),
         };
-        let registered = backend::registered_or_log(&*backend);
+        // With a gateway saved, its consoles are the ones to show.
+        let saved_gateway = backend.saved_gateway();
+        let registered = if saved_gateway.is_some() {
+            Vec::new()
+        } else {
+            backend::registered_or_log(&*backend)
+        };
         let hosts = merge_hosts(&registered, None, Vec::new());
+        let device_id = backend.device_id();
 
         let mut view = AppView {
             backend,
             screen,
             gateway: None,
+            gateway_down: None,
+            gateway_consoles: Vec::new(),
+            gateway_at: None,
+            gateway_failing: false,
+            device_id,
+            take_over: None,
+            downgrade: None,
+            hud_note: None,
             tailscale: Tailscale::NotRunning,
             devices: Vec::new(),
             registered,
@@ -622,7 +664,10 @@ impl AppView {
             _ticker: ticker,
             _subscriptions: subscriptions,
         };
-        view.rediscover(false, window, cx);
+        match saved_gateway {
+            Some(addr) => view.connect_gateway(addr, false, window, cx),
+            None => view.rediscover(false, window, cx),
+        }
         view.recheck(window, cx);
         view.refresh_tailscale(window, cx);
         view
@@ -649,6 +694,7 @@ impl AppView {
             PathKind::Direct | PathKind::Lan => t::ok(),
             PathKind::PeerRelay => t::accent_text(),
             PathKind::Derp => t::warn(),
+            PathKind::Tailscale | PathKind::Tunnel => t::muted(),
         }
     }
 
@@ -687,7 +733,8 @@ impl AppView {
         self.remerge();
     }
 
-    /// Asks the home network who is there. `announce` says how it went.
+    /// Asks the home network who is there, or the gateway what it sees.
+    /// `announce` says how it went.
     pub fn rediscover(&mut self, announce: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.rediscover {
             return;
@@ -695,47 +742,22 @@ impl AppView {
         self.busy.rediscover = true;
         let backend = self.backend.clone();
         let registered = self.registered.clone();
+        let gateway = self.gateway.as_ref().map(|g| g.address.clone());
         cx.spawn_in(window, async move |this, cx| {
             let found = cx
-                .background_spawn(async move { backend.discover(&registered) })
+                .background_spawn(async move {
+                    match gateway {
+                        Some(gw) => {
+                            let consoles = backend::gw_consoles(&*backend, &gw);
+                            Discovered::Gateway(gw, consoles)
+                        }
+                        None => Discovered::Lan(backend.discover(&registered)),
+                    }
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.busy.rediscover = false;
-                match found {
-                    Ok(found) => {
-                        let n = found.len();
-                        this.found = Some(found);
-                        this.remerge();
-                        if std::mem::take(&mut this.autoconnect) {
-                            match this.primary_host() {
-                                Some(host) if this.hosts[host].power != Power::Offline => {
-                                    this.start_connect(host, window, cx)
-                                }
-                                Some(host) => {
-                                    let name = this.hosts[host].name.clone();
-                                    this.fail(window, cx, format!("{name} 在局域网里没有回应，没法连接"));
-                                }
-                                None => this.fail(window, cx, "还没有配对过的 PS5"),
-                            }
-                        }
-                        if announce {
-                            let text = if n == 0 {
-                                "没有 PS5 回应。确认 PS5 开着或在待机，和这台电脑在同一个局域网里".to_owned()
-                            } else {
-                                format!("发现完成：{n} 台 PS5 有回应")
-                            };
-                            this.notify(window, cx, text);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("discovery: {e:#}");
-                        if this.found.is_none() {
-                            this.found = Some(Vec::new());
-                            this.remerge();
-                        }
-                        this.fail(window, cx, format!("没能在局域网里找 PS5：{e}"));
-                    }
-                }
+                this.discovered(found, announce, window, cx);
                 cx.notify();
             })
             .ok();
@@ -744,10 +766,96 @@ impl AppView {
         cx.notify();
     }
 
-    /// The MAC and address to wake a paired console at.
+    fn discovered(&mut self, found: Discovered, announce: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let answered = match found {
+            Discovered::Lan(Ok(found)) => {
+                let n = found.len();
+                self.found = Some(found);
+                self.remerge();
+                Ok(n)
+            }
+            Discovered::Gateway(gw, Ok(consoles)) => {
+                // Switched meanwhile: not this gateway's any more.
+                if self.gateway.as_ref().is_none_or(|g| g.address != gw) {
+                    return;
+                }
+                self.apply_gateway(consoles, now(cx));
+                self.gateway_failing = false;
+                Ok(self.found.as_ref().map_or(0, Vec::len))
+            }
+            Discovered::Lan(Err(e)) => Err(format!("没能在局域网里找 PS5：{e}")),
+            Discovered::Gateway(gw, Err(e)) => {
+                if self.gateway.as_ref().is_none_or(|g| g.address != gw) {
+                    return;
+                }
+                // Tried again on the next refresh.
+                self.gateway_at = Some(now(cx));
+                let first = !std::mem::replace(&mut self.gateway_failing, true);
+                if !first && !announce {
+                    log::debug!("the gateway still doesn't answer: {e:#}");
+                    return;
+                }
+                Err(format!("网关没有回答：{e:#}"))
+            }
+        };
+        match answered {
+            Ok(n) => {
+                if std::mem::take(&mut self.autoconnect) {
+                    match self.primary_host() {
+                        Some(host) if self.hosts[host].power != Power::Offline => {
+                            self.start_connect(host, window, cx)
+                        }
+                        Some(host) => {
+                            let name = self.hosts[host].name.clone();
+                            let where_ = if self.gateway.is_some() { "网关在家里" } else { "在" };
+                            self.fail(window, cx, format!("{name} {where_}局域网里没有回应，没法连接"));
+                        }
+                        None => self.fail(window, cx, "还没有配对过的 PS5"),
+                    }
+                }
+                if announce {
+                    let text = match (n, self.gateway.as_ref()) {
+                        (0, None) => "没有 PS5 回应。确认 PS5 开着或在待机，和这台电脑在同一个局域网里".to_owned(),
+                        (0, Some(gw)) => format!("网关 {} 在家里没找到 PS5。确认 PS5 开着或在待机，和网关在同一个局域网里", gw.name),
+                        (n, _) => format!("发现完成：{n} 台 PS5 有回应"),
+                    };
+                    self.notify(window, cx, text);
+                }
+            }
+            Err(e) => {
+                log::warn!("discovery: {e}");
+                if self.found.is_none() {
+                    self.found = Some(Vec::new());
+                    self.remerge();
+                }
+                self.fail(window, cx, e);
+            }
+        }
+    }
+
+    /// The gateway's console list: its pairings, what it sees on the home
+    /// network, and the sessions it holds.
+    fn apply_gateway(&mut self, consoles: Vec<ConsoleInfo>, now: Instant) {
+        let (registered, found) = from_gateway(&consoles);
+        self.registered = registered;
+        self.found = Some(found);
+        self.remerge();
+        apply_sessions(&mut self.hosts, &consoles, &self.device_id, now);
+        // The one we stream is ours, whatever the list says.
+        if let Some(s) = &self.session {
+            let h = &mut self.hosts[s.host];
+            h.kept_until = None;
+            h.in_use_by = None;
+        }
+        self.gateway_consoles = consoles;
+        self.gateway_at = Some(now);
+    }
+
+    /// The MAC and address to wake a paired console at. The gateway needs
+    /// only the MAC.
     fn wake_target(&self, ix: usize) -> Option<(String, String)> {
         let h = self.hosts.get(ix).filter(|h| h.paired)?;
-        Some((h.mac.clone()?, h.addr.clone())).filter(|(_, addr)| !addr.is_empty())
+        Some((h.mac.clone()?, h.addr.clone())).filter(|(_, addr)| !addr.is_empty() || self.gateway.is_some())
     }
 
     fn host_by_mac(&self, mac: &str) -> Option<usize> {
@@ -773,6 +881,16 @@ impl AppView {
         }
     }
 
+    /// Wakes a console, through the gateway if there is one.
+    fn wake_task(&self, mac: String, addr: String, cancel: Arc<AtomicBool>) -> impl FnOnce() -> Result<(), WakeError> + Send + 'static {
+        let backend = self.backend.clone();
+        let gateway = self.gateway.as_ref().map(|g| g.address.clone());
+        move || match gateway {
+            Some(gw) => backend::gw_wake(&*backend, &gw, &mac, &cancel),
+            None => backend.wake(&mac, &addr, &cancel),
+        }
+    }
+
     /// 仅唤醒.
     pub fn wake(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((mac, addr)) = self.wake_target(ix) else {
@@ -783,14 +901,9 @@ impl AppView {
         }
         self.busy.waking = Some(ix);
         let name = self.hosts[ix].name.clone();
-        let backend = self.backend.clone();
+        let task = self.wake_task(mac.clone(), addr, Arc::default());
         cx.spawn_in(window, async move |this, cx| {
-            let which = mac.clone();
-            let result = cx
-                .background_spawn(async move {
-                    backend.wake(&which, &addr, &AtomicBool::new(false))
-                })
-                .await;
+            let result = cx.background_spawn(async move { task() }).await;
             this.update_in(cx, |this, window, cx| {
                 this.busy.waking = None;
                 match result {
@@ -836,6 +949,25 @@ impl AppView {
             return;
         };
         let (name, mac) = (h.name.clone(), h.mac.clone());
+        if let (Some(gw), Some(mac)) = (self.gateway.as_ref(), mac.clone()) {
+            let (backend, gw) = (self.backend.clone(), gw.address.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move { backend::gw_ok(&*backend, &gw, &Request::Forget { mac }) })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    match result {
+                        Ok(()) => this.notify(window, cx, format!("网关已删除{name} 的配对")),
+                        Err(e) => this.fail(window, cx, format!("没能删除{name} 的配对：{e:#}")),
+                    }
+                    this.rediscover(false, window, cx);
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         match mac.map(|mac| self.backend.forget(&mac)) {
             Some(Ok(())) => {
                 self.reload_registered();
@@ -855,14 +987,10 @@ impl AppView {
         let Some(h) = self.hosts.get(host) else {
             return;
         };
-        // The gateway still holds this one (only the tests have a gateway).
-        if h.kept_until.is_some() {
-            self.enter_stream(host, now(cx), Link::Playing, window, cx);
-            return;
-        }
         // A retry starts over.
         self.live = None;
-        let standby = h.power == Power::Standby;
+        // A session the gateway keeps has the console up.
+        let standby = h.power == Power::Standby && h.kept_until.is_none();
         let id = self.id();
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect = Some(Connect {
@@ -892,11 +1020,9 @@ impl AppView {
                 took: None,
             });
         }
-        let backend = self.backend.clone();
+        let task = self.wake_task(mac, addr, cancel);
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { backend.wake(&mac, &addr, &cancel) })
-                .await;
+            let result = cx.background_spawn(async move { task() }).await;
             this.update_in(cx, |this, window, cx| this.woke(id, result, window, cx))
                 .ok();
         })
@@ -936,15 +1062,32 @@ impl AppView {
         };
         let (host, id) = (c.host, c.id);
         let h = &self.hosts[host];
-        c.steps.push(Step {
-            title: "登录 PS5",
-            detail: "用配对时存下的密钥建立串流会话".into(),
-            took: None,
+        let kept = h.kept_until.is_some();
+        c.steps.push(match (&self.gateway, kept) {
+            (Some(_), true) => Step {
+                title: "接回会话",
+                detail: "网关一直开着和 PS5 的会话，不用重新登录".into(),
+                took: None,
+            },
+            (Some(gw), false) => Step {
+                title: "登录 PS5",
+                detail: format!("网关 {} 用它配对时存下的密钥建立串流会话", gw.name).into(),
+                took: None,
+            },
+            (None, _) => Step {
+                title: "登录 PS5",
+                detail: "用配对时存下的密钥建立串流会话".into(),
+                took: None,
+            },
         });
         c.steps.push(Step {
             title: "接收画面",
             // The way and the profile, once the stream has picked them.
-            detail: "按网络选档位".into(),
+            detail: if self.gateway.is_some() {
+                "网关先测这条路的带宽，再选档位".into()
+            } else {
+                "按网络选档位".into()
+            },
             took: None,
         });
         c.current = c.steps.len() - 2;
@@ -956,6 +1099,11 @@ impl AppView {
         };
         let surface = video_surface(window);
         let video = surface.is_some();
+        let via = self.gateway.as_ref().map(|gw| stream::Via {
+            gateway: gw.address.clone(),
+            takeover: self.take_over.take() == Some(host),
+            keep_minutes: self.settings.keep_minutes,
+        });
         let req = StreamRequest {
             mac,
             addr: h.addr.clone(),
@@ -964,6 +1112,7 @@ impl AppView {
             synthesis: h.interp.unwrap_or(self.settings.interp).synthesis(),
             display_hz: DISPLAY_HZ,
             surface,
+            via,
         };
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -994,9 +1143,9 @@ impl AppView {
         };
         match result {
             Ok(stream) => {
-                let info = stream.info();
-                if let Some(step) = c.steps.last_mut() {
-                    step.detail = format!("{} · {}", info.path.label(), stream::profile::describe(&info.profile)).into();
+                let detail = self.stream_detail(&stream.info());
+                if let Some(step) = self.connect.as_mut().and_then(|c| c.steps.last_mut()) {
+                    step.detail = detail;
                 }
                 self.live = Some(Live {
                     host,
@@ -1006,9 +1155,31 @@ impl AppView {
                 });
                 self.poll_stream(window, cx);
             }
-            Err(e) => c.failed = Some(ConnectFailure::Stream(format!("{e:#}").into())),
+            Err(e) => match e.downcast_ref::<stream::InUse>() {
+                // Another device has it: offer to take it over.
+                Some(in_use) => {
+                    self.hosts[host].in_use_by = Some(Controller {
+                        device: in_use.device.clone(),
+                        minutes: (in_use.seconds / 60) as u32,
+                    });
+                    self.connect = None;
+                    self.go(Screen::Main(Page::Hosts), cx);
+                    self.open_takeover(host, window, cx);
+                }
+                None => c.failed = Some(ConnectFailure::Stream(format!("{e:#}").into())),
+            },
         }
         cx.notify();
+    }
+
+    /// "经网关 home-gw · Tailscale 直连 · 1080p · 60 帧 · 10 Mbps · HEVC".
+    fn stream_detail(&self, info: &stream::StreamInfo) -> SharedString {
+        let profile = stream::profile::describe(&info.profile);
+        match (&self.gateway, info.gateway) {
+            (Some(gw), true) => format!("经网关 {} · {} · {profile}", gw.name, info.path.label()),
+            _ => format!("{} · {profile}", info.path.label()),
+        }
+        .into()
     }
 
     /// Takes in what the stream reports; the ticker calls this.
@@ -1020,6 +1191,10 @@ impl AppView {
         for event in live.stream.events() {
             log::info!("stream: {event:?}");
             let now = now(cx);
+            // The gateway has said what it asked the console for.
+            let detail = matches!(event, StreamEvent::Connected)
+                .then(|| self.live.as_ref().map(|l| self.stream_detail(&l.stream.info())))
+                .flatten();
             let connecting = self
                 .connect
                 .as_mut()
@@ -1035,6 +1210,9 @@ impl AppView {
                         c.steps[c.current].took = Some(now - c.since);
                         c.current = (c.current + 1).min(c.steps.len() - 1);
                         c.since = now;
+                        if let (Some(step), Some(detail)) = (c.steps.last_mut(), detail) {
+                            step.detail = detail;
+                        }
                     }
                     // The console took it: worth remembering.
                     if let Some(Passcode::Sent { pin, remember: true }) = unlocked {
@@ -1060,6 +1238,13 @@ impl AppView {
                         self.passcode_needed(incorrect, window, cx);
                     }
                 }
+                // The gateway gave up the session while we were cut off.
+                StreamEvent::Ended(_) if self.session.as_ref().is_some_and(|s| {
+                    matches!(s.link, Link::Lost { .. } | Link::Resuming { .. })
+                }) =>
+                {
+                    self.expire(now);
+                }
                 StreamEvent::Ended(why) => match why {
                     Some(why) => self.stream_failed(why.into(), window, cx),
                     None => {
@@ -1067,6 +1252,42 @@ impl AppView {
                         self.stream_failed(format!("{name} 结束了串流").into(), window, cx);
                     }
                 },
+                StreamEvent::Interrupted => self.link_lost(None, cx),
+                StreamEvent::Resumed => {
+                    if let Some(s) = &mut self.session
+                        && let Link::Lost { since, .. } | Link::Resuming { since, .. } = s.link
+                    {
+                        s.link = Link::Recovered {
+                            cut: now.saturating_duration_since(since),
+                            until: now + PANEL_AFTER,
+                        };
+                    }
+                }
+                StreamEvent::TakenOver { by } => {
+                    if self.session.is_some() {
+                        self.taken_over(&by, window, cx);
+                    } else {
+                        self.stream_failed(format!("{by} 接管了这台 PS5").into(), window, cx);
+                    }
+                }
+                StreamEvent::SuggestDowngrade { to, measured_kbps } => {
+                    let mbps = measured_kbps as f32 / 1000.0;
+                    if self.settings.on_weak == OnWeak::Auto {
+                        if let Some(l) = &self.live {
+                            l.stream.step_down();
+                        }
+                        self.hud_note = Some((format!("网络只够 {mbps:.1} Mbps，降到 {to}"), now + NOTE_FOR));
+                    } else {
+                        self.hud_note = Some((format!("网络只够 {mbps:.1} Mbps · 按 Esc 可以降档"), now + NOTE_FOR));
+                        self.downgrade = Some(to);
+                    }
+                    self.update_hud(now);
+                }
+                StreamEvent::Rebuilding { to } => {
+                    self.downgrade = None;
+                    self.hud_note = Some((format!("正在切换到 {to}…"), now + NOTE_FOR));
+                    self.update_hud(now);
+                }
             }
             if self.live.is_none() {
                 break;
@@ -1159,9 +1380,14 @@ impl AppView {
         }
         r.login_pin = pin.clone();
         let backend = self.backend.clone();
+        let gateway = self.gateway.as_ref().map(|g| g.address.clone());
         cx.background_spawn(async move {
             let what = if pin.is_some() { "remembering" } else { "forgetting" };
-            if let Err(e) = backend.remember_login_pin(&mac, pin.as_deref()) {
+            let done = match gateway {
+                Some(gw) => backend::gw_ok(&*backend, &gw, &Request::LoginPin { mac: mac.clone(), pin }),
+                None => backend.remember_login_pin(&mac, pin.as_deref()),
+            };
+            if let Err(e) = done {
                 log::warn!("{what} the login passcode of {mac}: {e:#}");
             }
         })
@@ -1184,7 +1410,10 @@ impl AppView {
 
     pub fn cancel_connect(&mut self, cx: &mut Context<Self>) {
         self.connect = None;
-        self.live = None;
+        // Half started: nothing for the gateway to keep.
+        if let Some(live) = self.live.take() {
+            live.stream.end_session();
+        }
         self.go(Screen::Main(Page::Hosts), cx);
     }
 
@@ -1217,6 +1446,8 @@ impl AppView {
             self.entered_fullscreen = true;
         }
         self.stream_menu = false;
+        self.downgrade = None;
+        self.hud_note = None;
         self.held_keys.clear();
         // The first numbers count from here, not from the login.
         self.stats = StreamStats::default();
@@ -1239,6 +1470,9 @@ impl AppView {
     fn leave_stream(&mut self, window: &mut Window) {
         self.session = None;
         self.live = None;
+        self.downgrade = None;
+        // The gateway's sessions changed: ask soon.
+        self.gateway_at = None;
         self.held_keys.clear();
         self.stream_menu = false;
         if self.entered_fullscreen && window.is_fullscreen() {
@@ -1253,8 +1487,13 @@ impl AppView {
     fn update_hud(&self, now: Instant) {
         if let Some(live) = &self.live {
             let hint = self.menu_hint_until.is_some_and(|until| now < until);
+            let note = self
+                .hud_note
+                .as_ref()
+                .filter(|(_, until)| now < *until)
+                .map(|(n, _)| n.as_str());
             live.stream
-                .set_hud(crate::pages::stream::hud_text(&self.stats, self.settings.overlay, hint));
+                .set_hud(crate::pages::stream::hud_text(&self.stats, self.settings.overlay, hint, note));
         }
     }
 
@@ -1317,6 +1556,18 @@ impl AppView {
         }
     }
 
+    /// 降档 in the stream menu: the gateway restarts the console session at
+    /// the profile it suggested.
+    pub fn accept_downgrade(&mut self, cx: &mut Context<Self>) {
+        if self.downgrade.take().is_some()
+            && let Some(live) = &self.live
+        {
+            live.stream.step_down();
+        }
+        self.stream_menu = false;
+        cx.notify();
+    }
+
     pub fn close_stream_menu(&mut self, cx: &mut Context<Self>) {
         self.stream_menu = false;
         cx.notify();
@@ -1339,12 +1590,11 @@ impl AppView {
         self.go(Screen::Main(Page::Hosts), cx);
     }
 
-    /// The stream stopped getting data. The stream pipeline will call this;
-    /// the tests do now.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The stream stopped getting data from the gateway. `heals_after`:
+    /// the tests' network comes back by itself.
     pub fn link_lost(&mut self, heals_after: Option<Duration>, cx: &mut Context<Self>) {
         let now = now(cx);
-        if let Some(s) = &mut self.session {
+        if let Some(s) = self.session.as_mut().filter(|s| !matches!(s.link, Link::Lost { .. } | Link::Expired { .. })) {
             s.cuts += 1;
             s.last_cut = Some(hh_mm(crate::pages::local_time_of_day()));
             s.link = Link::Lost {
@@ -1355,31 +1605,51 @@ impl AppView {
         }
     }
 
-    /// 立即重试.
+    /// 立即重试: the link carries on from a fresh socket, as after a
+    /// network change.
     pub fn retry_link(&mut self, cx: &mut Context<Self>) {
         let now = now(cx);
-        if let Some(s) = &mut self.session {
-            if let Link::Lost { since, .. } = s.link {
-                s.link = Link::Resuming {
-                    since,
-                    until: now + RESUME_TAKES,
-                };
-                cx.notify();
+        if let Some(s) = &mut self.session
+            && let Link::Lost { since, .. } = s.link
+        {
+            if let Some(live) = &self.live {
+                live.stream.retry();
             }
+            s.link = Link::Resuming {
+                since,
+                until: now + RESUME_WAIT,
+            };
+            cx.notify();
         }
     }
 
-    /// 重新连接 after the session expired, or 取消 with `false`.
-    pub fn reconnect(&mut self, start: bool, cx: &mut Context<Self>) {
-        let now = now(cx);
-        if let Some(Session {
-            link: Link::Expired { reconnecting, .. },
-            ..
-        }) = &mut self.session
-        {
-            *reconnecting = start.then_some(now + RECONNECT_TAKES);
-            cx.notify();
+    /// The gateway no longer holds the session.
+    fn expire(&mut self, now: Instant) {
+        if let Some(s) = &mut self.session {
+            let since = match s.link {
+                Link::Lost { since, .. } | Link::Resuming { since, .. } => since,
+                _ => now,
+            };
+            s.link = Link::Expired {
+                played: since.saturating_duration_since(s.started),
+                reconnecting: None,
+            };
+            // Nothing more will come; the panel shows without the picture.
+            self.live = None;
         }
+    }
+
+    /// 重新连接 after the session expired: a new session from the start,
+    /// on the connecting page. `false` (取消) leaves the panel up.
+    pub fn reconnect(&mut self, start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.session.as_ref().map(|s| s.host) else {
+            return;
+        };
+        if start {
+            self.leave_stream(window);
+            self.start_connect(host, window, cx);
+        }
+        cx.notify();
     }
 
     /// Off the stream to the hosts page or the report.
@@ -1388,10 +1658,8 @@ impl AppView {
         self.go(to, cx);
     }
 
-    /// Another device took the console over (FR-GW-05). The gateway will
-    /// say so; the tests do now. The input watchdog has already released
-    /// every key.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Another device took the console over (FR-GW-05), as the gateway
+    /// says. Its input watchdog has already released every key.
     pub fn taken_over(&mut self, by: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &self.session else {
             return;
@@ -1412,8 +1680,36 @@ impl AppView {
         self.go(Screen::Main(Page::Hosts), cx);
     }
 
-    pub fn confirm_takeover(&mut self, host: usize, cx: &mut Context<Self>) {
-        self.busy.taking = Some((host, now(cx) + TAKEOVER_TAKES));
+    /// 接管: connects, telling the gateway to end the other device's stream.
+    pub fn confirm_takeover(&mut self, host: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.takeover = None;
+        self.take_over = Some(host);
+        self.hosts[host].in_use_by = None;
+        self.start_connect(host, window, cx);
+    }
+
+    /// 结束会话 on a console the gateway keeps.
+    pub fn end_kept(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(gw), Some(mac)) = (self.gateway.as_ref(), self.hosts.get(ix).and_then(|h| h.mac.clone())) else {
+            return;
+        };
+        let name = self.hosts[ix].name.clone();
+        self.hosts[ix].kept_until = None;
+        let (backend, gw) = (self.backend.clone(), gw.address.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend::gw_ok(&*backend, &gw, &Request::End { mac }) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => this.notify(window, cx, format!("网关已结束{name}的会话")),
+                    Err(e) => this.fail(window, cx, format!("没能结束{name}的会话：{e:#}")),
+                }
+                this.rediscover(false, window, cx);
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1544,10 +1840,16 @@ impl AppView {
         self.pair.error = None;
         self.pair.stage = PairStage::Busy;
         let backend = self.backend.clone();
+        let gateway = self.gateway.as_ref().map(|g| g.address.clone());
         cx.spawn_in(window, async move |this, cx| {
             let target = addr.clone();
             let result = cx
-                .background_spawn(async move { backend.register(&target, account, pin) })
+                .background_spawn(async move {
+                    match gateway {
+                        Some(gw) => backend::gw_register(&*backend, &gw, &target, account, pin),
+                        None => backend.register(&target, account, pin),
+                    }
+                })
                 .await;
             this.update_in(cx, |this, window, cx| this.paired(addr, result, window, cx))
                 .ok();
@@ -1579,7 +1881,15 @@ impl AppView {
                     addr,
                     ready: true,
                 });
-                self.reload_registered();
+                if self.gateway.is_some() {
+                    if !self.registered.iter().any(|x| x.mac == r.mac) {
+                        self.registered.push(r.clone());
+                    }
+                    self.remerge();
+                    self.rediscover(false, window, cx);
+                } else {
+                    self.reload_registered();
+                }
                 let name = if r.name.is_empty() { "PS5".to_owned() } else { r.name };
                 self.pair.stage = PairStage::Done(name.into());
             }
@@ -1596,24 +1906,130 @@ impl AppView {
 
     // --- Gateway and environment -----------------------------------------
 
-    pub fn connect_manual_gateway(&mut self, cx: &mut Context<Self>) {
+    /// 连接 under 手动填写.
+    pub fn connect_manual_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let addr = self.inputs.gateway_addr.read(cx).value().trim().to_owned();
-        self.gateway_error = Some(if addr.is_empty() {
-            "先填网关的名称或 IP".into()
+        let problem: Option<SharedString> = if addr.is_empty() {
+            Some("先填网关的名称或 IP".into())
         } else if !is_lan_ip(&addr) && !matches!(self.tailscale, Tailscale::Running { .. }) {
-            "本机 Tailscale 没在运行。在家可以直接填网关的局域网 IP；在外面要先按上面的步骤启动 Tailscale。"
-                .into()
-        } else if let Some(d) = self.devices.iter().find(|d| {
-            d.status == DeviceStatus::Offline && (d.name == addr || d.magic_dns == addr || d.ip == addr)
-        }) {
-            format!("{} 现在离线。确认它开着、登录着 Tailscale。", d.name).into()
-        } else {
-            format!(
-                "没能连上 {addr}：网关程序还在开发（M1），现在还没有可连的网关。在家不用网关也行，主机页直接在局域网里找 PS5。"
+            Some(
+                "本机 Tailscale 没在运行。在家可以直接填网关的局域网 IP；在外面要先按上面的步骤启动 Tailscale。"
+                    .into(),
             )
-            .into()
-        });
+        } else {
+            self.devices
+                .iter()
+                .find(|d| {
+                    d.status == DeviceStatus::Offline && (d.name == addr || d.magic_dns == addr || d.ip == addr)
+                })
+                .map(|d| format!("{} 现在离线。确认它开着、登录着 Tailscale。", d.name).into())
+        };
+        match problem {
+            Some(p) => {
+                self.gateway_error = Some(p);
+                cx.notify();
+            }
+            None => self.connect_gateway(addr, true, window, cx),
+        }
+    }
+
+    /// Asks `addr` whether it's a gateway; if so, uses it from now on.
+    /// `chosen`: picked on the gateway page (otherwise the saved one, at
+    /// start).
+    pub fn connect_gateway(&mut self, addr: String, chosen: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.gateway {
+            return;
+        }
+        self.busy.gateway = true;
+        self.gateway_error = None;
+        let backend = self.backend.clone();
+        let asked = addr.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.gateway_hello(&asked) })
+                .await;
+            this.update_in(cx, |this, window, cx| this.gateway_answered(addr, chosen, result, window, cx))
+                .ok();
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn gateway_answered(
+        &mut self,
+        addr: String,
+        chosen: bool,
+        result: anyhow::Result<Gateway>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy.gateway = false;
+        match result {
+            Ok(gw) => {
+                let switched = self.gateway.as_ref().is_none_or(|old| old.id != gw.id);
+                log::info!("gateway {} ({}) at {addr}, {} · {:?} ms", gw.name, gw.version, gw.path.label(), gw.rtt_ms);
+                if chosen {
+                    self.notify(window, cx, format!("已连上网关 {}", gw.name));
+                    let backend = self.backend.clone();
+                    let saved = addr.clone();
+                    cx.background_spawn(async move {
+                        if let Err(e) = backend.save_gateway(Some(&saved)) {
+                            log::warn!("saving the gateway: {e:#}");
+                        }
+                    })
+                    .detach();
+                    self.go(Screen::Main(Page::Hosts), cx);
+                }
+                self.gateway = Some(gw);
+                self.gateway_down = None;
+                if switched {
+                    // Its consoles, not this computer's or another gateway's.
+                    self.registered.clear();
+                    self.found = None;
+                    self.gateway_consoles.clear();
+                    self.remerge();
+                }
+                self.rediscover(false, window, cx);
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                log::warn!("gateway at {addr}: {why}");
+                if chosen {
+                    self.gateway_error = Some(format!("没能连上 {addr}：{why}").into());
+                } else {
+                    // The saved one is away: home consoles meanwhile.
+                    self.gateway_down = Some((addr, why.into()));
+                    if self.gateway.is_none() {
+                        self.reload_registered();
+                        self.rediscover(false, window, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 不用网关: back to consoles on the home network, from this computer.
+    pub fn forget_gateway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.gateway = None;
+        self.gateway_down = None;
+        self.gateway_consoles.clear();
+        self.gateway_at = None;
+        self.found = None;
+        for h in &mut self.hosts {
+            h.kept_until = None;
+            h.in_use_by = None;
+        }
+        self.reload_registered();
+        let backend = self.backend.clone();
+        cx.background_spawn(async move {
+            if let Err(e) = backend.save_gateway(None) {
+                log::warn!("forgetting the gateway: {e:#}");
+            }
+        })
+        .detach();
+        self.go(Screen::Main(Page::Hosts), cx);
+        self.rediscover(false, window, cx);
     }
 
     pub fn refresh_tailscale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1702,24 +2118,31 @@ impl AppView {
             dirty |= self.stream_menu;
         }
 
-        if let Some((host, until)) = self.busy.taking {
-            if now >= until {
-                self.busy.taking = None;
-                self.takeover = None;
-                self.hosts[host].in_use_by = None;
-                self.start_connect(host, window, cx);
-                dirty = true;
-            }
+        // The gateway's sessions change by themselves.
+        if self.gateway.is_some()
+            && matches!(self.screen, Screen::Main(_))
+            && !self.busy.rediscover
+            && self.gateway_at.is_none_or(|at| now >= at + GATEWAY_REFRESH)
+        {
+            self.gateway_at = Some(now);
+            self.rediscover(false, window, cx);
+        }
+
+        if self.hud_note.as_ref().is_some_and(|(_, until)| now >= *until) {
+            self.hud_note = None;
+            self.update_hud(now);
         }
 
         let keep = self.keep();
+        let mut expired = false;
         if let Some(s) = &mut self.session {
             let next = match s.link {
                 Link::Playing => None,
-                Link::Lost { since, .. } if now >= since + keep => Some(Link::Expired {
-                    played: since.saturating_duration_since(s.started),
-                    reconnecting: None,
-                }),
+                // The gateway has given up on it too by now.
+                Link::Lost { since, .. } if now >= since + keep => {
+                    expired = true;
+                    None
+                }
                 Link::Lost {
                     since,
                     heals: Some(heals),
@@ -1727,21 +2150,9 @@ impl AppView {
                     cut: now - since,
                     until: now + PANEL_AFTER,
                 }),
-                Link::Resuming { since, until } if now >= until => Some(Link::Recovered {
-                    cut: until - since,
-                    until: now + PANEL_AFTER,
-                }),
+                // No answer to 立即重试 yet: the break shows again.
+                Link::Resuming { since, until } if now >= until => Some(Link::Lost { since, heals: None }),
                 Link::Recovered { until, .. } if now >= until => Some(Link::Playing),
-                Link::Expired {
-                    reconnecting: Some(until),
-                    ..
-                } if now >= until => {
-                    // A new session: a new start, nothing carried over.
-                    s.started = now;
-                    s.cuts = 0;
-                    s.last_cut = None;
-                    Some(Link::Playing)
-                }
                 _ => None,
             };
             // Counting up or down while the link is anything but fine.
@@ -1749,6 +2160,9 @@ impl AppView {
             if let Some(next) = next {
                 s.link = next;
             }
+        }
+        if expired {
+            self.expire(now);
         }
 
         for h in &mut self.hosts {
@@ -1848,11 +2262,10 @@ impl AppView {
                         .font_weight(FontWeight::MEDIUM)
                         .child(gw.name.clone()),
                 )
-                .child(div().ml_auto().text_color(t::muted()).child(format!(
-                    "{} · {} ms",
-                    gw.path.label(),
-                    gw.path.rtt_ms()
-                ))),
+                .child(div().ml_auto().text_color(t::muted()).child(match gw.rtt_ms {
+                    Some(ms) => format!("{} · {ms} ms", gw.path.label()),
+                    None => gw.path.label().to_owned(),
+                })),
             None => h_flex()
                 .gap(px(8.))
                 .text_color(t::muted())

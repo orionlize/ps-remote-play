@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! 连接家里的网关: lists the devices `tailscale status` shows. There is no
-//! gateway program yet (M1), so none of them can be picked and the manual
-//! address says so. Artboard "AddGateway".
+//! 连接家里的网关: the devices `tailscale status` shows, each with 连接
+//! (asks it whether it runs a gateway), or an address typed in; and the
+//! gateway in use, with the way back to home-network-only. Artboard
+//! "AddGateway".
 
 use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::{IconName, h_flex, v_flex};
+use gpui_component::{Disableable as _, IconName, h_flex, v_flex};
 
 use crate::app::{AppView, Page, Screen};
 use crate::model::*;
@@ -53,7 +54,7 @@ impl AppView {
                         .child("怎么部署网关")
                         .child(ui::icon(IconName::ExternalLink, 14., t::accent_text()))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.notify(window, cx, "部署指南还没写好，会放在仓库的 docs 目录里");
+                            this.notify(window, cx, "部署指南在仓库的 docs/gateway.md：systemd 或 Docker，配对，Tailscale 和 Peer Relay");
                         })),
                 ),
             );
@@ -64,6 +65,21 @@ impl AppView {
             .gap(px(20.))
             .child(brand)
             .child(intro);
+
+        if let Some(gw) = &self.gateway {
+            column = column.child(ui::notice(
+                Tone::Info,
+                gpui_kit_assets::IconName::Server,
+                Rich::new()
+                    .strong(&format!("正在用网关 {}", gw.name), t::text())
+                    .color(&format!(" · {} · {}", gw.address, gw.path.label()), t::muted()),
+                Some(
+                    ui::secondary_button("gateway-forget", "不用网关")
+                        .on_click(cx.listener(|this, _, window, cx| this.forget_gateway(window, cx)))
+                        .into_any_element(),
+                ),
+            ));
+        }
 
         match &self.tailscale {
             Tailscale::Running { device } => {
@@ -166,10 +182,11 @@ impl AppView {
                         ),
                     )
                     .child(
-                        ui::secondary_button("gateway-manual", "连接")
+                        ui::secondary_button("gateway-manual", if self.busy.gateway { "正在连接…" } else { "连接" })
                             .px(px(16.))
+                            .loading(self.busy.gateway)
                             .on_click(
-                                cx.listener(|this, _, _, cx| this.connect_manual_gateway(cx)),
+                                cx.listener(|this, _, window, cx| this.connect_manual_gateway(window, cx)),
                             ),
                     ),
             );
@@ -199,8 +216,23 @@ impl AppView {
     fn device_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rescanning = self.busy.tailscale;
         let count = self.devices.len();
+        let busy = self.busy.gateway;
+        let current = self.gateway.as_ref().map(|g| g.address.as_str());
         let rows = self.devices.iter().enumerate().map(|(i, d)| {
             let online = d.status == DeviceStatus::Online;
+            // MagicDNS names survive address changes; the IP when there's none.
+            let addr = if d.magic_dns.is_empty() { d.ip.clone() } else { d.magic_dns.clone() };
+            let in_use = current.is_some_and(|c| c == addr || c == d.ip || c == d.name);
+            let action = if in_use {
+                ui::dot_label("正在用", t::ok()).text_size(px(13.)).into_any_element()
+            } else {
+                ui::secondary_button(("device-connect", i), "连接")
+                    .disabled(!online || busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.connect_gateway(addr.clone(), true, window, cx)
+                    }))
+                    .into_any_element()
+            };
             let icon = match d.kind {
                 DeviceKind::Server => gpui_kit_assets::IconName::Server,
                 DeviceKind::Computer => gpui_kit_assets::IconName::Monitor,
@@ -232,6 +264,7 @@ impl AppView {
                                 .child(if online { " · 在线" } else { " · 离线" }),
                         ),
                 )
+                .child(action)
         });
         let empty = (count == 0).then(|| {
             div()
@@ -274,7 +307,7 @@ impl AppView {
                     .border_t_1()
                     .border_color(t::divider())
                     .child(ui::small(
-                        "列出本机 Tailscale 能看到的设备。网关程序还在开发，暂时认不出哪台在跑网关；网关不另做授权，能连上就能用。",
+                        "列出本机 Tailscale 能看到的设备。点「连接」会问它上面有没有网关在跑（端口 9420）；网关不另做授权，能连上就能用。",
                     )),
             )
     }

@@ -2,9 +2,9 @@
 //! The stream screen. The picture is not GPUI's: it is our own Vulkan plane
 //! over the window (stream::video), which goes under this page while it
 //! draws the stream menu (Esc or Ctrl+Alt+M; Q in it disconnects) or what
-//! shows when the network drops
-//! (artboards "长断·后台重连浮层" and "长断·会话已过期"; until breaks are
-//! detected, only the tests get there).
+//! shows when the way to the gateway drops
+//! (artboards "长断·后台重连浮层" and "长断·会话已过期"; a direct stream
+//! has no gateway to hold it, so it never gets there).
 //! The requirements' overlay is to move into the Vulkan pipeline as egui
 //! (docs/requirements.md 5.4); this GPUI menu stands in until then.
 
@@ -18,16 +18,17 @@ use crate::app::{AppView, Link, PANEL_AFTER, Page, Screen, Session};
 use crate::model::*;
 use crate::stream::{self, StreamStats};
 use crate::theme as t;
-use crate::ui;
+use crate::ui::{self, Rich, Tone};
 
 /// The gateway retries about this often while the network is down.
 const RETRY_EVERY: u64 = 3;
 
 /// Over the picture's top-left corner, drawn by the video plane
 /// (stream::hud): the frame rate on screen and the network round trip, more
-/// with the detailed overlay, and for a while after the picture comes, how
-/// to get to the menu. None: nothing to show.
-pub fn hud_text(st: &StreamStats, overlay: Overlay, menu_hint: bool) -> Option<String> {
+/// with the detailed overlay, a note from the gateway (a step down), and for
+/// a while after the picture comes, how to get to the menu. None: nothing to
+/// show.
+pub fn hud_text(st: &StreamStats, overlay: Overlay, menu_hint: bool, note: Option<&str>) -> Option<String> {
     let fps = if st.width == 0 {
         "--".to_owned()
     } else {
@@ -47,6 +48,9 @@ pub fn hud_text(st: &StreamStats, overlay: Overlay, menu_hint: bool) -> Option<S
         if let Some(share) = made(st) {
             parts.push(format!("补帧 {share}"));
         }
+    }
+    if let Some(n) = note {
+        parts.push(n.to_owned());
     }
     if menu_hint {
         parts.push("按 Esc 打开菜单".to_owned());
@@ -289,11 +293,28 @@ impl AppView {
         let st = self.stats;
         let way = self.live.as_ref().map_or_else(String::new, |l| {
             let info = l.stream.info();
+            let via = match (&self.gateway, info.gateway) {
+                (Some(gw), true) => format!("经网关 {} · ", gw.name),
+                _ => String::new(),
+            };
             format!(
-                "{} · {} · {}",
+                "{via}{} · {} · {}",
                 info.path.label(),
                 stream::profile::describe(&info.profile),
                 synthesis_label(info.synthesis)
+            )
+        });
+        // The gateway's suggestion, when 弱网时 is 先问我.
+        let downgrade = self.downgrade.as_ref().map(|to| {
+            ui::notice(
+                Tone::Warn,
+                IconName::TriangleAlert,
+                Rich::new().plain(&format!("这条路带不动现在的码率，网关建议降到 {to}。")),
+                Some(
+                    ui::warn_button("menu-downgrade", "降档")
+                        .on_click(cx.listener(|this, _, _, cx| this.accept_downgrade(cx)))
+                        .into_any_element(),
+                ),
             )
         });
         let numbers = if st.width == 0 {
@@ -367,6 +388,7 @@ impl AppView {
                     .child(ui::caption(way).text_color(t::muted()))
                     .child(div().mt(px(4.)).font_family(t::MONO_FONT).text_size(px(13.)).child(numbers)),
             )
+            .children(downgrade)
             .child(pad)
             .child(
                 h_flex()
@@ -568,7 +590,7 @@ impl AppView {
                 .child(ui::busy_row(format!("正在连接{name}，建立新会话")))
                 .child(
                     ui::secondary_button("expired-cancel", "取消")
-                        .on_click(cx.listener(|this, _, _, cx| this.reconnect(false, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.reconnect(false, window, cx))),
                 )
         } else {
             h_flex()
@@ -590,7 +612,7 @@ impl AppView {
                     ui::primary_button("expired-reconnect", "重新连接")
                         .h(px(36.))
                         .px(px(16.))
-                        .on_click(cx.listener(|this, _, _, cx| this.reconnect(true, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.reconnect(true, window, cx))),
                 )
         };
         ui::dialog(

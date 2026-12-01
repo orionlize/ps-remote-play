@@ -29,6 +29,10 @@ pub struct Bitstream {
     _log: Arc<Log>,
 }
 
+// SAFETY: the parser state is owned and only used through &mut self; its
+// one pointer is to the Log held alongside, which is Send and Sync.
+unsafe impl Send for Bitstream {}
+
 /// Slice headers are a few dozen bytes; the parser only ever sees this much
 /// of a frame (it scans the whole of what it's given for the NAL's end).
 const SLICE_HEAD: usize = 512;

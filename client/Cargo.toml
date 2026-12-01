@@ -27,6 +27,8 @@ wayland-protocols = { version = "0.32.9", features = ["client", "unstable"] }
 # the gateway in M1).
 chiaki = { path = "../crates/chiaki" }
 consoles = { path = "../crates/consoles" }
+# Streams, pairing and wakeup through the home gateway.
+gwproto = { path = "../crates/gwproto" }
 # PSN sign-in for the account ID pairing needs.
 psn = { path = "../crates/psn" }
 # T1 frame synthesis (Vulkan compute).

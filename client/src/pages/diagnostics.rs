@@ -3,9 +3,8 @@
 //! "Diagnostics".
 //!
 //! The checks are run on this machine by `backend`. The export writes a
-//! text file to the downloads folder; until the gateway and the stream are
-//! wired in it holds only the version, the system, the checks and the
-//! settings, and says so.
+//! text file to the downloads folder; until sessions are recorded it holds
+//! only the version, the system, the checks and the settings, and says so.
 
 use std::path::{Path, PathBuf};
 
@@ -354,7 +353,7 @@ impl AppView {
         }
         line(&format!("已配对的主机：{} 台", self.registered.len()));
         line("");
-        line("还没接入网关和串流，所以没有会话日志和指标时间线。");
+        line("还没记录串流会话，所以没有会话日志和指标时间线。");
         line("");
         line("== 系统");
         line(&format!("发行版：{}", os_name()));

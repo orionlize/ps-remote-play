@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What the pages show. Consoles come from this computer's pairings and the
-//! home network (`backend`); there is no gateway yet (M1), so the gateway,
-//! kept sessions and session reports stay empty until it exists.
+//! home network (`backend`), or from the home gateway once one is
+//! connected; session reports stay empty until the stream records them.
 
 use std::time::{Duration, Instant};
 
-/// How we reach the gateway. The gateway (M1) will report it; until then
-/// only the tests have one.
-#[allow(dead_code)]
+/// How we reach the gateway, by the route to it and `tailscale status`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathKind {
     Direct,
@@ -15,6 +13,10 @@ pub enum PathKind {
     Derp,
     /// At home, straight to the gateway's LAN address; Tailscale not involved.
     Lan,
+    /// Tailscale, but `tailscale status` doesn't say which way.
+    Tailscale,
+    /// Some other VPN.
+    Tunnel,
 }
 
 impl PathKind {
@@ -24,26 +26,39 @@ impl PathKind {
             PathKind::PeerRelay => "Peer Relay",
             PathKind::Derp => "DERP",
             PathKind::Lan => "局域网",
-        }
-    }
-
-    pub fn rtt_ms(self) -> u32 {
-        match self {
-            PathKind::Direct => 38,
-            PathKind::PeerRelay => 46,
-            PathKind::Derp => 112,
-            PathKind::Lan => 2,
+            PathKind::Tailscale => "Tailscale",
+            PathKind::Tunnel => "VPN",
         }
     }
 }
 
+impl From<crate::stream::Path> for PathKind {
+    fn from(p: crate::stream::Path) -> PathKind {
+        use crate::stream::Path;
+        match p {
+            Path::Lan => PathKind::Lan,
+            Path::TsDirect => PathKind::Direct,
+            Path::TsPeerRelay => PathKind::PeerRelay,
+            Path::TsDerp => PathKind::Derp,
+            Path::Tailscale => PathKind::Tailscale,
+            Path::Tunnel => PathKind::Tunnel,
+        }
+    }
+}
+
+/// The home gateway, as it answered.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Gateway {
     pub name: String,
-    /// How we reach it: its MagicDNS name, or its LAN IP at home.
+    /// How we reach it, as typed: its MagicDNS name or Tailscale IP, or its
+    /// LAN IP at home.
     pub address: String,
     pub version: String,
+    /// Stable per gateway.
+    pub id: String,
     pub path: PathKind,
-    pub uplink_mbps: u32,
+    /// How long its answer took, a round trip and a bit.
+    pub rtt_ms: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -522,19 +537,75 @@ pub fn is_lan_ip(s: &str) -> bool {
         .is_ok_and(|ip| ip.is_private())
 }
 
-/// The recommended profile (FR-AV-05). Over DERP it is the conservative one.
-/// Without a gateway the client streams straight from the console on the
-/// home network.
+/// The recommended profile (FR-AV-05), as the gateway picks it: at home
+/// the console's best; otherwise from a bandwidth probe at the start, at
+/// most 6 Mbps over DERP. Without a gateway the client streams straight
+/// from the console on the home network.
 pub fn recommended(gateway: Option<&Gateway>) -> (&'static str, String) {
     match gateway {
         None => ("1080p · 60 fps · 15 Mbps", "局域网直连".into()),
+        Some(gw) if gw.path == PathKind::Lan => ("1080p · 60 fps · 15 Mbps", "在家，经网关".into()),
         Some(gw) if gw.path == PathKind::Derp => {
-            ("720p · 60 fps · 8 Mbps", "经 DERP，按保守档位".into())
+            ("720p · 60 fps · 6 Mbps", "经 DERP，按保守档位".into())
         }
-        Some(gw) => (
-            "1080p · 60 fps · 15 Mbps",
-            format!("按网关测得的上行 {} Mbps", gw.uplink_mbps),
+        Some(_) => (
+            "按测速选档",
+            "网关开始串流前先测这条路的带宽，再定分辨率和码率".into(),
         ),
+    }
+}
+
+/// The gateway's console list as pairings and discovery answers, for
+/// `merge_hosts`.
+pub fn from_gateway(consoles: &[gwproto::api::ConsoleInfo]) -> (Vec<Registered>, Vec<Found>) {
+    use gwproto::api::PowerState;
+    let registered = consoles
+        .iter()
+        .filter(|c| c.paired)
+        .map(|c| Registered {
+            mac: c.mac.clone(),
+            name: c.name.clone(),
+            addr: c.addr.clone(),
+            // The gateway keeps its own and gives it when asked.
+            login_pin: None,
+        })
+        .collect();
+    let found = consoles
+        .iter()
+        .filter(|c| c.ps5 && c.state != PowerState::Offline)
+        .filter_map(|c| {
+            Some(Found {
+                mac: Some(c.mac.clone()),
+                name: c.name.clone(),
+                addr: c.addr.clone()?,
+                ready: c.state == PowerState::Ready,
+            })
+        })
+        .collect();
+    (registered, found)
+}
+
+/// The gateway's sessions on the hosts: kept ones count down, and one
+/// another device streams is in use. `me` is this computer's device ID.
+pub fn apply_sessions(hosts: &mut [Host], consoles: &[gwproto::api::ConsoleInfo], me: &str, now: Instant) {
+    for h in hosts.iter_mut() {
+        let session = consoles
+            .iter()
+            .find(|c| h.mac.as_deref() == Some(c.mac.as_str()))
+            .and_then(|c| c.session.as_ref());
+        h.kept_until = None;
+        h.in_use_by = None;
+        let Some(s) = session else {
+            continue;
+        };
+        if let Some(left) = s.kept_left.filter(|_| !s.attached) {
+            h.kept_until = Some(now + Duration::from_secs(left));
+        } else if s.attached && s.device_id != me {
+            h.in_use_by = Some(Controller {
+                device: s.device_name.clone(),
+                minutes: (s.seconds / 60) as u32,
+            });
+        }
     }
 }
 

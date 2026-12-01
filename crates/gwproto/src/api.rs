@@ -164,6 +164,10 @@ pub enum ErrorCode {
     Console,
     /// The console didn't wake in time.
     NotReady,
+    /// Pairing: the console said no (wrong PIN or account ID).
+    Rejected,
+    /// Pairing: the console didn't answer.
+    NoAnswer,
     Internal,
 }
 

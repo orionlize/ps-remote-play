@@ -129,6 +129,8 @@ struct Shared {
     msgs: Mutex<MsgSender>,
     stats: Mutex<LinkStats>,
     stop: AtomicBool,
+    /// How we left, once we have.
+    bye: Mutex<Option<ByeReason>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -222,6 +224,7 @@ impl Link {
             msgs: Mutex::default(),
             stats: Mutex::default(),
             stop: AtomicBool::new(false),
+            bye: Mutex::default(),
         });
         let for_thread = shared.clone();
         let thread = std::thread::Builder::new()
@@ -275,6 +278,7 @@ impl Link {
     }
 
     fn finish(&mut self, reason: ByeReason) {
+        lock(&self.shared.bye).get_or_insert(reason);
         if self.shared.stop.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -663,6 +667,7 @@ fn run(shared: Arc<Shared>, cfg: LinkConfig, handler: Box<dyn LinkHandler>) {
         stats.protecting = lock(&shared.input).protecting;
     }
     if !matches!(rx.state, LinkState::Closed(_)) {
-        rx.set_state(LinkState::Closed(ByeReason::Detach));
+        let ours = lock(&shared.bye).unwrap_or(ByeReason::Detach);
+        rx.set_state(LinkState::Closed(ours));
     }
 }

@@ -44,7 +44,10 @@ impl AppView {
         let gw = self.gateway.as_ref();
         let (profile, _) = recommended(gw);
         let route = match gw {
-            Some(gw) => format!("{profile} · 经 {}（{} {} ms）", gw.name, gw.path.label(), gw.path.rtt_ms()),
+            Some(gw) => match gw.rtt_ms {
+                Some(ms) => format!("{profile} · 经 {}（{} {ms} ms）", gw.name, gw.path.label()),
+                None => format!("{profile} · 经 {}（{}）", gw.name, gw.path.label()),
+            },
             None => format!("{profile} · 局域网直连 {}", h.addr),
         };
         let heading = if c.failed.is_some() {

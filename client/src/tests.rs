@@ -5,20 +5,21 @@
 //! (`ui::button` and friends register them as debug selectors), and the
 //! executor's clock is stepped where the app waits.
 //!
-//! The gateway, kept sessions, breaks and takeovers have no source yet but
-//! the tests, which set them up directly.
+//! The gateway is a fake too: the same consoles, answering on the control
+//! connection, with the sessions our fake streams leave behind.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::Root;
+use gwproto::api::{ConsoleInfo, PowerState, Request, Response, SessionInfo};
 
 use crate::app::{AppView, ConnectFailure, Ended, Link, Page, PairStage, Passcode, PsnStage, Screen};
 use crate::backend::Backend;
 use crate::model::*;
-use crate::stream::{self, Pad, Quality, Stream, StreamEvent, StreamInfo, StreamRequest, StreamStats};
+use crate::stream::{self, Pad, Quality, Stream, StreamEvent, StreamInfo, StreamRequest, StreamStats, Via};
 
 const LIVING: &str = "aa0000000001";
 /// Whose PSN sign-in the fake backend reports; "AQIDBAUGBwg=" in base64.
@@ -27,6 +28,56 @@ const TESTER: psn::Account = psn::Account {
     online_id: None,
 };
 const STUDY: &str = "bb0000000002";
+/// The fake gateway's MagicDNS name, and this computer's device ID.
+const GW: &str = "home-gw.tail1234.ts.net";
+const ME: &str = "this-laptop";
+
+/// The gateway at home: it sees what discovery here sees, and has paired
+/// with the living-room console.
+struct FakeGateway {
+    /// It answers on these addresses.
+    addrs: Vec<String>,
+    consoles: Vec<ConsoleInfo>,
+    /// What the app asked it, in order (Consoles left out).
+    asked: Vec<Request>,
+}
+
+fn home_gateway() -> FakeGateway {
+    let console = |mac: &str, name: &str, addr: &str, state, paired| ConsoleInfo {
+        mac: mac.into(),
+        name: name.into(),
+        addr: Some(addr.into()),
+        state,
+        paired,
+        ps5: true,
+        session: None,
+    };
+    FakeGateway {
+        addrs: vec![GW.into(), "nas.tail1234.ts.net".into(), "192.168.1.2".into()],
+        consoles: vec![
+            console(LIVING, "客厅 PS5", "192.168.1.23", PowerState::Standby, true),
+            console(STUDY, "书房 PS5", "192.168.1.31", PowerState::Ready, false),
+        ],
+        asked: Vec::new(),
+    }
+}
+
+impl FakeGateway {
+    fn console(&mut self, mac: &str) -> &mut ConsoleInfo {
+        self.consoles.iter_mut().find(|c| c.mac == mac).expect("a console the gateway knows")
+    }
+}
+
+fn session(device_id: &str, device_name: &str, attached: bool, kept_left: Option<u64>) -> SessionInfo {
+    SessionInfo {
+        device_id: device_id.into(),
+        device_name: device_name.into(),
+        attached,
+        seconds: 42 * 60,
+        kept_left,
+        profile: None,
+    }
+}
 
 /// What the fake backend's world looks like; tests change it as they go.
 struct World {
@@ -64,6 +115,14 @@ struct World {
     hud: Arc<Mutex<Option<String>>>,
     /// Login passcodes sent to the console.
     pins: Arc<Mutex<Vec<String>>>,
+    /// The gateway on the tailnet, if any.
+    gateway: Option<Arc<Mutex<FakeGateway>>>,
+    saved_gateway: Option<String>,
+    /// How the last stream was to go: through which gateway, taking over.
+    asked_via: Option<Option<Via>>,
+    /// What the app asked of its streams besides the above: "retry",
+    /// "step_down", "end_session".
+    calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
 struct FakeStream {
@@ -74,6 +133,25 @@ struct FakeStream {
     stats: Arc<Mutex<StreamStats>>,
     hud: Arc<Mutex<Option<String>>>,
     pins: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    /// Through the gateway: which console, and how long it's kept after.
+    gateway: Option<(Arc<Mutex<FakeGateway>>, String, u32)>,
+    end: AtomicBool,
+}
+
+impl Drop for FakeStream {
+    /// The gateway keeps the session, or ends it when asked to.
+    fn drop(&mut self) {
+        if let Some((gw, mac, keep)) = &self.gateway {
+            let mut g = gw.lock().unwrap();
+            let c = g.console(mac);
+            // Unless another device has taken it.
+            if c.session.as_ref().is_some_and(|s| s.device_id == ME) {
+                c.session = (!self.end.load(Ordering::Relaxed))
+                    .then(|| session(ME, "laptop", false, Some(u64::from(*keep) * 60)));
+            }
+        }
+    }
 }
 
 impl Stream for FakeStream {
@@ -105,6 +183,19 @@ impl Stream for FakeStream {
 
     fn set_login_pin(&self, pin: &str) {
         self.pins.lock().unwrap().push(pin.to_owned());
+    }
+
+    fn retry(&self) {
+        self.calls.lock().unwrap().push("retry");
+    }
+
+    fn step_down(&self) {
+        self.calls.lock().unwrap().push("step_down");
+    }
+
+    fn end_session(&self) {
+        self.calls.lock().unwrap().push("end_session");
+        self.end.store(true, Ordering::Relaxed);
     }
 }
 
@@ -148,6 +239,10 @@ fn home() -> World {
         stats: Arc::default(),
         hud: Arc::default(),
         pins: Arc::default(),
+        gateway: None,
+        saved_gateway: None,
+        asked_via: None,
+        calls: Arc::default(),
     }
 }
 
@@ -273,9 +368,31 @@ impl Backend for Fake {
         w.streams += 1;
         w.asked = Some((req.quality, req.jitter_cap));
         w.asked_synthesis = Some(req.synthesis);
+        w.asked_via = Some(req.via.clone());
         if let Some(e) = w.stream_fails.take() {
             anyhow::bail!(e);
         }
+        let gateway = match &req.via {
+            Some(via) => {
+                let gw = w.gateway.clone().expect("a gateway to stream through");
+                let mut g = gw.lock().unwrap();
+                assert!(g.addrs.contains(&via.gateway));
+                let c = g.console(&req.mac);
+                if let Some(s) = c.session.as_ref().filter(|s| s.attached && s.device_id != ME)
+                    && !via.takeover
+                {
+                    return Err(stream::InUse {
+                        device: s.device_name.clone(),
+                        seconds: s.seconds,
+                    }
+                    .into());
+                }
+                c.session = Some(session(ME, "laptop", true, None));
+                drop(g);
+                Some((gw, req.mac.clone(), via.keep_minutes))
+            }
+            None => None,
+        };
         let events = Arc::new(Mutex::new(w.stream_answers.clone()));
         w.stream_events = events.clone();
         let profile = stream::profile::pick(stream::Path::Lan, req.quality);
@@ -285,6 +402,7 @@ impl Backend for Fake {
                 profile,
                 mtu: None,
                 synthesis: req.synthesis.on_screen(req.display_hz, profile.max_fps),
+                gateway: req.via.is_some(),
             },
             events,
             keys: w.keys.clone(),
@@ -292,7 +410,83 @@ impl Backend for Fake {
             stats: w.stats.clone(),
             hud: w.hud.clone(),
             pins: w.pins.clone(),
+            calls: w.calls.clone(),
+            gateway,
+            end: AtomicBool::new(false),
         }))
+    }
+
+    fn saved_gateway(&self) -> Option<String> {
+        self.world().saved_gateway.clone()
+    }
+
+    fn save_gateway(&self, addr: Option<&str>) -> anyhow::Result<()> {
+        self.world().saved_gateway = addr.map(str::to_owned);
+        Ok(())
+    }
+
+    fn gateway_hello(&self, addr: &str) -> anyhow::Result<Gateway> {
+        let w = self.world();
+        match &w.gateway {
+            Some(g) if g.lock().unwrap().addrs.iter().any(|a| a == addr) => Ok(Gateway {
+                name: "home-gw".into(),
+                address: addr.into(),
+                version: "0.1.0".into(),
+                id: "gw-1".into(),
+                path: if addr.starts_with("192.168.") { PathKind::Lan } else { PathKind::Direct },
+                rtt_ms: Some(31),
+            }),
+            _ => anyhow::bail!("{addr}:9420 上没有网关在应答"),
+        }
+    }
+
+    fn gateway_call(&self, addr: &str, req: &Request, _: Duration) -> anyhow::Result<Response> {
+        let gw = self.world().gateway.clone();
+        let Some(gw) = gw else {
+            anyhow::bail!("网关 {addr} 没有应答");
+        };
+        let mut g = gw.lock().unwrap();
+        if !g.addrs.iter().any(|a| a == addr) {
+            anyhow::bail!("网关 {addr} 没有应答");
+        }
+        if *req != Request::Consoles {
+            g.asked.push(req.clone());
+        }
+        Ok(match req {
+            Request::Consoles => Response::Consoles {
+                consoles: g.consoles.clone(),
+            },
+            Request::Wake { mac } => {
+                g.console(mac).state = PowerState::Ready;
+                Response::Woke { ms: 12_000 }
+            }
+            Request::Register { addr, .. } => {
+                let c = g
+                    .consoles
+                    .iter_mut()
+                    .find(|c| c.addr.as_deref() == Some(addr.as_str()))
+                    .expect("a console the gateway sees");
+                c.paired = true;
+                Response::Registered {
+                    mac: c.mac.clone(),
+                    name: c.name.clone(),
+                }
+            }
+            Request::Forget { mac } => {
+                g.console(mac).paired = false;
+                Response::Ok
+            }
+            Request::End { mac } => {
+                g.console(mac).session = None;
+                Response::Ok
+            }
+            Request::LoginPin { .. } => Response::Ok,
+            other => panic!("the fake gateway doesn't do {other:?}"),
+        })
+    }
+
+    fn device_id(&self) -> String {
+        ME.into()
     }
 }
 
@@ -368,18 +562,22 @@ fn lose_link(view: &Entity<AppView>, cx: &mut VisualTestContext, heals: Option<D
     draw(cx);
 }
 
-/// The gateway the app will have in M1.
-fn with_gateway(view: &Entity<AppView>, cx: &mut VisualTestContext) {
-    view.update(cx, |v, _| {
-        v.gateway = Some(Gateway {
-            name: "home-gw".into(),
-            address: "home-gw.tail1234.ts.net".into(),
-            version: "0.1.0".into(),
-            path: PathKind::Direct,
-            uplink_mbps: 22,
-        })
-    });
+/// The gateway at home comes up, and the app connects to it as if picked
+/// on the gateway page.
+fn with_gateway(fake: &Fake, view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    fake.world().gateway = Some(Arc::new(Mutex::new(home_gateway())));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.connect_gateway(GW.into(), true, window, cx)));
     draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.gateway.as_ref().unwrap().name, "home-gw"));
+}
+
+fn gateway_asked(fake: &Fake) -> Vec<Request> {
+    let gw = fake.world().gateway.clone().unwrap();
+    gw.lock().unwrap().asked.clone()
+}
+
+fn calls(fake: &Fake) -> Vec<&'static str> {
+    fake.world().calls.lock().unwrap().clone()
 }
 
 fn with_report(view: &Entity<AppView>, cx: &mut VisualTestContext) {
@@ -529,12 +727,19 @@ fn deleting_a_pairing_asks_first(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn taking_over_asks_first(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
-    view.update(cx, |v, _| {
-        v.hosts[0].in_use_by = Some(Controller {
-            device: "study-pc".into(),
-            minutes: 42,
-        })
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    {
+        let gw = fake.world().gateway.clone().unwrap();
+        let mut g = gw.lock().unwrap();
+        let c = g.console(LIVING);
+        c.state = PowerState::Ready;
+        c.session = Some(session("study", "study-pc", true, None));
+    }
+    click(cx, "rediscover");
+    view.read_with(cx, |v, _| {
+        let other = v.hosts[0].in_use_by.as_ref().unwrap();
+        assert_eq!((other.device.as_str(), other.minutes), ("study-pc", 42));
     });
     click(cx, "takeover-0");
     view.read_with(cx, |v, _| assert_eq!(v.takeover, Some(0)));
@@ -546,19 +751,38 @@ fn taking_over_asks_first(cx: &mut TestAppContext) {
     click(cx, "takeover-cancel");
     view.read_with(cx, |v, _| assert_eq!(v.takeover, None));
 
+    // The gateway ends the other stream as ours starts.
     click(cx, "takeover-0");
     click(cx, "takeover-confirm");
-    // The gateway ends the other stream first; meanwhile there's no way out.
-    view.read_with(cx, |v, _| assert!(v.busy.taking.is_some()));
-    cx.simulate_keystrokes("escape");
-    draw(cx);
-    view.read_with(cx, |v, _| assert_eq!(v.takeover, Some(0)));
-    wait(cx, Duration::from_secs(1));
     assert_eq!(screen(&view, cx), Screen::Streaming);
+    let via = fake.world().asked_via.clone().unwrap().unwrap();
+    assert!(via.takeover);
     view.read_with(cx, |v, _| {
         assert_eq!(v.takeover, None);
         assert!(v.hosts[0].in_use_by.is_none());
     });
+}
+
+#[gpui::test]
+fn a_console_taken_meanwhile_offers_the_takeover(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    // Another device starts streaming after the list came.
+    {
+        let gw = fake.world().gateway.clone().unwrap();
+        gw.lock().unwrap().console(LIVING).session = Some(session("study", "study-pc", true, None));
+    }
+    click(cx, "wake-connect-0");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.takeover, Some(0));
+        assert_eq!(v.hosts[0].in_use_by.as_ref().unwrap().device, "study-pc");
+        assert!(v.connect.is_none());
+    });
+    assert!(!fake.world().asked_via.clone().unwrap().unwrap().takeover);
+    click(cx, "takeover-confirm");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    assert!(fake.world().asked_via.clone().unwrap().unwrap().takeover);
 }
 
 #[gpui::test]
@@ -578,21 +802,31 @@ fn a_short_break_only_freezes_the_picture(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_long_break_resumes_with_the_session_token(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
     stream(&view, cx);
-    lose_link(&view, cx, None);
+    stream_says(&fake, StreamEvent::Interrupted);
     wait(cx, Duration::from_secs(4));
+    assert!(matches!(link(&view, cx), Link::Lost { .. }));
     // The panel is up from three seconds on.
     click(cx, "lost-retry");
     assert!(matches!(link(&view, cx), Link::Resuming { .. }));
-    wait(cx, Duration::from_millis(1500));
+    assert_eq!(calls(&fake), ["retry"]);
+    // No answer in time: the break shows again; the link keeps trying.
+    wait(cx, Duration::from_secs(6));
+    assert!(matches!(link(&view, cx), Link::Lost { .. }));
+    stream_says(&fake, StreamEvent::Resumed);
+    wait(cx, Duration::from_millis(200));
     assert!(matches!(link(&view, cx), Link::Recovered { .. }));
+    wait(cx, Duration::from_secs(4));
+    assert_eq!(link(&view, cx), Link::Playing);
+    view.read_with(cx, |v, _| assert_eq!(v.session.as_ref().unwrap().cuts, 1));
 }
 
 #[gpui::test]
 fn disconnecting_during_a_break_keeps_the_session_from_the_break(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
-    with_gateway(&view, cx);
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
     stream(&view, cx);
     lose_link(&view, cx, None);
     wait(cx, Duration::from_secs(12));
@@ -604,33 +838,67 @@ fn disconnecting_during_a_break_keeps_the_session_from_the_break(cx: &mut TestAp
         assert!(left <= Duration::from_secs(10 * 60 - 12), "{left:?}");
         assert!(v.session.is_none());
     });
+    // Then the gateway's own count.
+    wait(cx, Duration::from_millis(200));
+    view.read_with(cx, |v, _| assert!(v.hosts[0].kept_until.is_some()));
+    assert!(calls(&fake).is_empty(), "detached, not ended");
     // Resuming skips waking: the gateway still holds the session.
     click(cx, "resume-0");
     assert_eq!(screen(&view, cx), Screen::Streaming);
+    let asked = gateway_asked(&fake);
+    assert_eq!(asked.iter().filter(|r| matches!(r, Request::Wake { .. })).count(), 1);
+}
+
+#[gpui::test]
+fn a_kept_session_can_be_ended(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    stream(&view, cx);
+    click(cx, "disconnect");
+    wait(cx, Duration::from_millis(200));
+    view.read_with(cx, |v, _| assert!(v.hosts[0].kept_until.is_some()));
+    assert!(shows(cx, "resume-0"));
+    click(cx, "end-session-0");
+    assert!(gateway_asked(&fake).contains(&Request::End { mac: LIVING.into() }));
+    view.read_with(cx, |v, _| assert!(v.hosts[0].kept_until.is_none()));
+    assert!(!shows(cx, "resume-0"));
 }
 
 #[gpui::test]
 fn the_gateway_gives_up_after_the_keep_time(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
-    with_gateway(&view, cx);
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
     stream(&view, cx);
     lose_link(&view, cx, None);
     wait(cx, Duration::from_secs(10 * 60));
     assert!(matches!(link(&view, cx), Link::Expired { .. }));
+    view.read_with(cx, |v, _| assert!(v.live.is_none(), "nothing more comes"));
 
+    // A new session from the start.
     click(cx, "expired-reconnect");
-    click(cx, "expired-cancel");
-    assert!(matches!(link(&view, cx), Link::Expired { reconnecting: None, .. }));
-    click(cx, "expired-reconnect");
-    wait(cx, Duration::from_secs(3));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
     assert_eq!(link(&view, cx), Link::Playing);
     view.read_with(cx, |v, _| assert_eq!(v.session.as_ref().unwrap().cuts, 0));
+    assert_eq!(fake.world().streams, 2);
+}
+
+#[gpui::test]
+fn the_gateway_saying_the_session_is_gone_during_a_break_expires_it(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    stream(&view, cx);
+    stream_says(&fake, StreamEvent::Interrupted);
+    wait(cx, Duration::from_secs(1));
+    stream_says(&fake, StreamEvent::Ended(Some("网关那边已经没有这个会话了".into())));
+    wait(cx, Duration::from_millis(200));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    assert!(matches!(link(&view, cx), Link::Expired { .. }));
 }
 
 #[gpui::test]
 fn an_expired_session_leads_to_its_report(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
-    with_gateway(&view, cx);
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
     with_report(&view, cx);
     stream(&view, cx);
     lose_link(&view, cx, None);
@@ -646,10 +914,15 @@ fn an_expired_session_leads_to_its_report(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn being_taken_over_ends_the_stream_and_offers_it_back(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
     stream(&view, cx);
-    cx.update(|window, cx| view.update(cx, |v, cx| v.taken_over("study-pc", window, cx)));
-    draw(cx);
+    {
+        let gw = fake.world().gateway.clone().unwrap();
+        gw.lock().unwrap().console(LIVING).session = Some(session("study", "study-pc", true, None));
+    }
+    stream_says(&fake, StreamEvent::TakenOver { by: "study-pc".into() });
+    wait(cx, Duration::from_millis(100));
     assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
     view.read_with(cx, |v, _| {
         assert_eq!(v.ended.as_ref().unwrap().by, "study-pc");
@@ -828,8 +1101,8 @@ fn gateway_error(view: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui::test]
-fn the_gateway_page_lists_the_tailnet_but_has_no_gateway_to_join(cx: &mut TestAppContext) {
-    let (_, view, cx) = open(cx, home(), &[]);
+fn the_gateway_page_checks_the_address_then_asks_it(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
     click(cx, "open-gateway");
     assert_eq!(screen(&view, cx), Screen::Gateway);
     view.read_with(cx, |v, _| assert_eq!(v.devices.len(), 2));
@@ -839,19 +1112,38 @@ fn the_gateway_page_lists_the_tailnet_but_has_no_gateway_to_join(cx: &mut TestAp
     fill_gateway(&view, cx, "phone.tail1234.ts.net");
     click(cx, "gateway-manual");
     assert!(gateway_error(&view, cx).contains("phone 现在离线"));
+    // Nothing runs a gateway yet.
     fill_gateway(&view, cx, "nas");
     click(cx, "gateway-manual");
-    assert!(gateway_error(&view, cx).contains("M1"));
+    assert!(gateway_error(&view, cx).contains("没有网关在应答"));
     view.read_with(cx, |v, _| assert!(v.gateway.is_none()));
 
-    click(cx, "gateway-back");
+    // Now the NAS does: its row connects.
+    fake.world().gateway = Some(Arc::new(Mutex::new(home_gateway())));
+    click(cx, "device-connect-0");
     assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| {
+        let gw = v.gateway.as_ref().unwrap();
+        assert_eq!((gw.name.as_str(), gw.address.as_str()), ("home-gw", "nas.tail1234.ts.net"));
+        assert!(v.gateway_error.is_none());
+    });
+    assert_eq!(fake.world().saved_gateway.as_deref(), Some("nas.tail1234.ts.net"));
+    assert!(!shows(cx, "gateway-empty"));
+
+    // And the way back to the home network alone.
+    click(cx, "switch-gateway");
+    click(cx, "gateway-forget");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| assert!(v.gateway.is_none()));
+    assert_eq!(fake.world().saved_gateway, None);
+    assert!(shows(cx, "gateway-empty"));
 }
 
 #[gpui::test]
 fn without_tailscale_the_gateway_page_says_how_to_start_it(cx: &mut TestAppContext) {
     let mut world = home();
     world.tailscale = false;
+    world.gateway = Some(Arc::new(Mutex::new(home_gateway())));
     let (fake, view, cx) = open(cx, world, &["--page", "gateway"]);
     assert!(shows(cx, "copy-ts-up"));
     fill_gateway(&view, cx, "home-gw");
@@ -860,12 +1152,191 @@ fn without_tailscale_the_gateway_page_says_how_to_start_it(cx: &mut TestAppConte
     // At home the LAN address needs no Tailscale.
     fill_gateway(&view, cx, "192.168.1.2");
     click(cx, "gateway-manual");
-    assert!(gateway_error(&view, cx).contains("M1"));
+    view.read_with(cx, |v, _| assert_eq!(v.gateway.as_ref().unwrap().path, PathKind::Lan));
 
     fake.world().tailscale = true;
+    click(cx, "switch-gateway");
     click(cx, "ts-recheck");
     view.read_with(cx, |v, _| assert!(matches!(v.tailscale, Tailscale::Running { .. })));
     assert!(!shows(cx, "copy-ts-up"));
+}
+
+#[gpui::test]
+fn the_gateway_s_consoles_replace_the_home_network_s(cx: &mut TestAppContext) {
+    let mut world = home();
+    let mut gw = home_gateway();
+    gw.consoles.push(ConsoleInfo {
+        mac: "cc0000000003".into(),
+        name: "卧室 PS5".into(),
+        addr: None,
+        state: PowerState::Offline,
+        paired: true,
+        ps5: true,
+        session: None,
+    });
+    world.gateway = Some(Arc::new(Mutex::new(gw)));
+    world.saved_gateway = Some(GW.into());
+    let (fake, view, cx) = open(cx, world, &[]);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.gateway.as_ref().unwrap().address, GW);
+        let hosts: Vec<(&str, Power, bool)> =
+            v.hosts.iter().map(|h| (h.name.as_str(), h.power, h.paired)).collect();
+        assert_eq!(
+            hosts,
+            [
+                ("客厅 PS5", Power::Standby, true),
+                ("卧室 PS5", Power::Offline, true),
+                ("书房 PS5", Power::Ready, false),
+            ]
+        );
+    });
+    // Its list again every few seconds.
+    {
+        let gw = fake.world().gateway.clone().unwrap();
+        gw.lock().unwrap().console(LIVING).session = Some(session("study", "study-pc", true, None));
+    }
+    wait(cx, Duration::from_secs(6));
+    view.read_with(cx, |v, _| assert_eq!(v.hosts[0].in_use_by.as_ref().unwrap().device, "study-pc"));
+}
+
+#[gpui::test]
+fn a_saved_gateway_that_does_not_answer_leaves_the_home_network(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.saved_gateway = Some(GW.into());
+    let (fake, view, cx) = open(cx, world, &[]);
+    view.read_with(cx, |v, _| {
+        assert!(v.gateway.is_none());
+        assert_eq!(v.gateway_down.as_ref().unwrap().0, GW);
+        // This computer's pairing, found here.
+        assert_eq!(v.hosts[0].power, Power::Standby);
+        assert!(v.hosts[0].paired);
+    });
+    assert!(shows(cx, "gateway-down"));
+    fake.world().gateway = Some(Arc::new(Mutex::new(home_gateway())));
+    click(cx, "gateway-retry");
+    view.read_with(cx, |v, _| {
+        assert!(v.gateway.is_some());
+        assert!(v.gateway_down.is_none());
+    });
+    assert!(!shows(cx, "gateway-down"));
+}
+
+#[gpui::test]
+fn wakes_and_streams_go_through_the_gateway(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    stream(&view, cx);
+    assert_eq!(fake.world().wakes, 0, "not from here");
+    assert_eq!(gateway_asked(&fake), [Request::Wake { mac: LIVING.into() }]);
+    let via = fake.world().asked_via.clone().unwrap().unwrap();
+    assert_eq!(
+        via,
+        Via {
+            gateway: GW.into(),
+            takeover: false,
+            keep_minutes: 10,
+        }
+    );
+    // 断开 leaves the session with the gateway.
+    click(cx, "disconnect");
+    wait(cx, Duration::from_millis(200));
+    view.read_with(cx, |v, app| {
+        let left = v.hosts[0].kept_until.unwrap() - crate::app::now(app);
+        assert!(left > Duration::from_secs(9 * 60), "{left:?}");
+    });
+}
+
+#[gpui::test]
+fn canceling_while_connecting_ends_the_gateway_s_session(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.stream_answers = Vec::new();
+    let (fake, view, cx) = open(cx, world, &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "wake-connect-0");
+    assert_eq!(screen(&view, cx), Screen::Connecting);
+    click(cx, "cancel");
+    assert_eq!(calls(&fake), ["end_session"]);
+    wait(cx, Duration::from_millis(200));
+    view.read_with(cx, |v, _| assert!(v.hosts[0].kept_until.is_none()));
+}
+
+#[gpui::test]
+fn a_suggested_step_down_waits_for_the_menu_unless_automatic(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    stream(&view, cx);
+    stream_says(&fake, StreamEvent::SuggestDowngrade {
+        to: "720p · 60 帧 · 6 Mbps · HEVC".into(),
+        measured_kbps: 7_400,
+    });
+    wait(cx, Duration::from_millis(100));
+    assert!(calls(&fake).is_empty());
+    let hud = fake.world().hud.lock().unwrap().clone().unwrap();
+    assert!(hud.contains("7.4 Mbps"), "{hud}");
+    cx.simulate_keystrokes("escape");
+    click(cx, "menu-downgrade");
+    assert_eq!(calls(&fake), ["step_down"]);
+    view.read_with(cx, |v, _| {
+        assert!(v.downgrade.is_none());
+        assert!(!v.stream_menu);
+    });
+
+    // 弱网时：自动降档.
+    view.update(cx, |v, _| v.settings.on_weak = OnWeak::Auto);
+    stream_says(&fake, StreamEvent::SuggestDowngrade {
+        to: "540p · 60 帧 · 2.5 Mbps · HEVC".into(),
+        measured_kbps: 3_100,
+    });
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(calls(&fake), ["step_down", "step_down"]);
+    let hud = fake.world().hud.lock().unwrap().clone().unwrap();
+    assert!(hud.contains("降到 540p"), "{hud}");
+    wait(cx, Duration::from_secs(7));
+    let hud = fake.world().hud.lock().unwrap().clone().unwrap_or_default();
+    assert!(!hud.contains("540p"), "the note goes: {hud}");
+}
+
+#[gpui::test]
+fn pairing_through_the_gateway(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "pair-new");
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.pair.stage, PairStage::Done(name) if name.as_ref() == "书房 PS5"));
+        assert!(v.hosts.iter().all(|h| h.paired));
+    });
+    assert_eq!(
+        gateway_asked(&fake),
+        [Request::Register {
+            addr: "192.168.1.31".into(),
+            account_id: "578437695752307201".into(),
+            pin: "12345678".into(),
+        }]
+    );
+    // Not on this computer.
+    assert_eq!(fake.world().registered.len(), 1);
+}
+
+#[gpui::test]
+fn a_passcode_typed_here_is_remembered_on_the_gateway(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.stream_answers = vec![StreamEvent::PinNeeded { incorrect: false }];
+    let (fake, view, cx) = open(cx, world, &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "wake-connect-0");
+    wait(cx, Duration::from_millis(100));
+    cx.simulate_keystrokes("0 4 2 7");
+    draw(cx);
+    assert_eq!(pins(&fake), ["0427"]);
+    stream_says(&fake, StreamEvent::Connected);
+    wait(cx, Duration::from_millis(100));
+    assert!(gateway_asked(&fake).contains(&Request::LoginPin {
+        mac: LIVING.into(),
+        pin: Some("0427".into()),
+    }));
+    assert_eq!(remembered(&fake), None, "not on this computer");
 }
 
 #[gpui::test]

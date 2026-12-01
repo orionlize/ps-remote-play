@@ -2,8 +2,9 @@
 //! The Linux client's app pages (hosts, pairing, settings, diagnostics) in
 //! GPUI. The stream itself is not drawn here: video goes on a Wayland
 //! subsurface and its overlay is egui in our own Vulkan pipeline
-//! (docs/requirements.md 5.4). There is no gateway yet: consoles are paired,
-//! found and woken from this computer, and connecting ends on a stand-in.
+//! (docs/requirements.md 5.4). With the home gateway connected, consoles
+//! are paired, found, woken and streamed through it; without one, straight
+//! from this computer on the home network.
 
 mod app;
 mod assets;

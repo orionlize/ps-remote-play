@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chiaki::Log;
 use chiaki::discovery::HostState;
-use chiaki::regist::{self, RegistRequest};
+use chiaki::regist::{self, RegistError, RegistRequest};
 use gwproto::api::{
     self, ConsoleInfo, ErrorCode, InUse, PowerState, Request, Response, SessionInfo, StreamRequest,
 };
@@ -21,6 +21,8 @@ use crate::session::{self, Attach, Console, Inbox, SessionHandle, Settings};
 
 /// The fake console's MAC, for testing without a console.
 pub const FAKE_MAC: &str = "020000000001";
+/// The longest keep time a client may ask for.
+const MAX_KEEP_MINUTES: u32 = 120;
 
 pub struct Config {
     pub name: String,
@@ -127,12 +129,9 @@ impl Gateway {
             device_name: st.device_name.clone(),
             attached: st.active(now),
             seconds: st.started.map_or(0, |s| now.saturating_duration_since(s).as_secs()),
-            kept_left: st.kept_since.map(|k| {
-                self.config
-                    .keep
-                    .saturating_sub(now.saturating_duration_since(k))
-                    .as_secs()
-            }),
+            kept_left: st
+                .kept_since
+                .map(|k| st.keep.saturating_sub(now.saturating_duration_since(k)).as_secs()),
             profile: st.profile,
         })
     }
@@ -241,6 +240,8 @@ impl Gateway {
                 },
                 Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
             },
+            Err(RegistError::Failed) => error(ErrorCode::Rejected, "the console turned the PIN or account ID down"),
+            Err(RegistError::TimedOut) => error(ErrorCode::NoAnswer, "the console didn't answer"),
             Err(e) => error(ErrorCode::Console, e.to_string()),
         }
     }

@@ -110,6 +110,8 @@ pub struct Status {
     pub last_heard: Option<Instant>,
     pub started: Option<Instant>,
     pub kept_since: Option<Instant>,
+    /// How long it's kept with nobody attached (a client may ask).
+    pub keep: Duration,
     pub profile: Option<Profile>,
     pub ended: bool,
 }
@@ -521,6 +523,7 @@ impl Session {
             }
         }
         st.kept_since = self.kept_since;
+        st.keep = self.settings.keep;
         st.profile = self.profile;
         st.ended = self.done;
     }

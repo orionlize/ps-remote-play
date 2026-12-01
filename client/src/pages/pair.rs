@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! 配对新主机: pick the console, give the PSN account ID and the 8 digits
-//! the PS5 shows. Until the gateway exists this computer pairs and keeps the
-//! keys; then the gateway will (FR-CON-02). Artboard "Pair".
+//! the PS5 shows. With a gateway, the gateway pairs and keeps the keys
+//! (FR-CON-02); without one, this computer does. Artboard "Pair".
 
 use gpui::{AnyElement, Context, ParentElement, Styled, Window, div, prelude::*, px};
 use gpui_component::input::{Input, OtpInput};
@@ -31,10 +31,16 @@ impl AppView {
             .child(crumbs)
             .child(ui::page_title("配对新主机").mt(px(6.)))
             .child(
-                ui::muted(format!(
-                    "每台 PS5 只需配对一次。现在由这台电脑直接配对，密钥存在 {}（只有你能读）；网关做好后改存到网关上。",
-                    keys_dir()
-                ))
+                ui::muted(match &self.gateway {
+                    Some(gw) => format!(
+                        "每台 PS5 只需配对一次。由网关 {} 配对，密钥存在网关上；在外面经网关串流用的就是这份配对。",
+                        gw.name
+                    ),
+                    None => format!(
+                        "每台 PS5 只需配对一次。由这台电脑直接配对，密钥存在 {}（只有你能读）；连上网关后要在网关上再配对一次。",
+                        keys_dir()
+                    ),
+                })
                 .mt(px(4.)),
             );
 
@@ -76,7 +82,7 @@ impl AppView {
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(t::muted())
-                            .child("在局域网发现"),
+                            .child(if self.gateway.is_some() { "网关发现" } else { "在局域网发现" }),
                     )
                     .when(!locked, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {

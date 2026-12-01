@@ -1,26 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Where the pages' data comes from. `Local` is this computer: the pairings
 //! saved next to `probe`'s (`~/.config/ps-streaming/hosts`), discovery and
-//! wakeup on the home network, `tailscale status`, and checks of the
-//! machine itself. The tests swap in a fake.
+//! wakeup on the home network, the home gateway's control connection,
+//! `tailscale status`, and checks of the machine itself. The tests swap in
+//! a fake.
 //!
 //! Every call blocks (discovery listens for two seconds, a wakeup waits up
 //! to 30), so the app runs them on the background executor.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use chiaki::Log;
 use chiaki::discovery::HostState;
 use chiaki::regist::{self, RegistError, RegistRequest};
 use consoles::store;
+use gwproto::api::{self, ConsoleInfo, ErrorCode, Request, Response};
 
 use crate::model::*;
-use crate::stream::{self, LiveStream, Reach, Stream, StreamRequest};
+use crate::stream::{self, Device, LiveStream, Reach, Stream, StreamRequest};
 
 pub trait Backend: Send + Sync + 'static {
     /// The consoles paired from this computer.
@@ -39,17 +41,36 @@ pub trait Backend: Send + Sync + 'static {
     fn wake(&self, mac: &str, addr: &str, cancel: &AtomicBool) -> Result<(), WakeError>;
     fn tailscale(&self) -> TailscaleStatus;
     fn environment(&self) -> Environment;
-    /// Logs in to a paired console and starts streaming; the rest arrives
-    /// as the stream's events.
+    /// Logs in to a paired console, or asks the gateway in `req.via` for
+    /// it, and starts streaming; the rest arrives as the stream's events.
+    /// Another device's console fails with `stream::InUse`.
     fn start_stream(&self, req: StreamRequest) -> Result<Box<dyn Stream>>;
+
+    /// The gateway this computer uses, as saved; None: none.
+    fn saved_gateway(&self) -> Option<String>;
+    /// Remembers the gateway, or that there is none.
+    fn save_gateway(&self, addr: Option<&str>) -> Result<()>;
+    /// Asks the gateway at `addr` who it is, and how we reach it.
+    fn gateway_hello(&self, addr: &str) -> Result<Gateway>;
+    /// One request to the gateway at `addr`. Its refusals come back as
+    /// `Response::Error`; `gw_*` below turn them into errors.
+    fn gateway_call(&self, addr: &str, req: &Request, timeout: Duration) -> Result<Response>;
+    /// This computer, as gateways know it (takeover is by device).
+    fn device_id(&self) -> String;
 }
 
 pub const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVER_FOR: Duration = Duration::from_secs(2);
 const REGIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A gateway answers at once, but over DERP that can take a while.
+const GATEWAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The gateway waits for the console: a wakeup up to 30 s, pairing 10.
+const GATEWAY_WAKE_TIMEOUT: Duration = Duration::from_secs(40);
+const GATEWAY_PAIR_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Local {
     log: Arc<Log>,
+    device: Device,
 }
 
 impl Local {
@@ -59,8 +80,53 @@ impl Local {
         }
         Local {
             log: Arc::new(Log::new()),
+            device: Device {
+                id: device_id(),
+                name: hostname(),
+            },
         }
     }
+}
+
+/// `~/.config/ps-streaming`, where `probe` keeps its pairings too.
+fn config_dir() -> Result<PathBuf> {
+    let hosts = store::dir()?;
+    Ok(hosts.parent().map(Path::to_path_buf).unwrap_or(hosts))
+}
+
+/// A random ID made on first use and kept in the config directory.
+fn device_id() -> String {
+    let path = config_dir().map(|d| d.join("device-id"));
+    if let Ok(p) = &path
+        && let Ok(text) = std::fs::read_to_string(p)
+        && text.trim().len() == 32
+    {
+        return text.trim().to_owned();
+    }
+    let mut bytes = [0u8; 16];
+    if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)) {
+        log::warn!("no randomness for the device ID: {e}");
+        bytes[..8].copy_from_slice(&(std::process::id() as u64 ^ 0x5053_3553).to_le_bytes());
+    }
+    let id = api::hex(&bytes);
+    let saved = path.and_then(|p| {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(std::fs::write(&p, format!("{id}\n"))?)
+    });
+    if let Err(e) = saved {
+        log::warn!("can't keep the device ID: {e:#}");
+    }
+    id
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_owned())
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "Linux".into())
 }
 
 fn registered_from(saved: &store::Saved) -> Registered {
@@ -86,8 +152,63 @@ impl Backend for Local {
     }
 
     fn start_stream(&self, req: StreamRequest) -> Result<Box<dyn Stream>> {
+        if let Some(via) = &req.via {
+            let addr = api::resolve(&via.gateway).with_context(|| format!("找不到网关 {}", via.gateway))?;
+            let reach = reach(&addr.ip().to_string());
+            let stream = LiveStream::through_gateway(req, addr, reach, &self.device, self.log.clone())?;
+            return Ok(Box::new(stream));
+        }
         let reach = reach(&req.addr);
         Ok(Box::new(LiveStream::start(req, reach, self.log.clone())?))
+    }
+
+    fn saved_gateway(&self) -> Option<String> {
+        let text = std::fs::read_to_string(config_dir().ok()?.join("gateway")).ok()?;
+        Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+    }
+
+    fn save_gateway(&self, addr: Option<&str>) -> Result<()> {
+        let path = config_dir()?.join("gateway");
+        match addr {
+            Some(a) => {
+                std::fs::create_dir_all(config_dir()?)?;
+                std::fs::write(&path, format!("{a}\n")).with_context(|| format!("writing {}", path.display()))
+            }
+            None => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    fn gateway_hello(&self, addr: &str) -> Result<Gateway> {
+        let sock = api::resolve(addr.trim()).with_context(|| format!("找不到 {addr}"))?;
+        let asked = Instant::now();
+        let answer = api::call(sock, &Request::Hello, GATEWAY_TIMEOUT)
+            .with_context(|| format!("{sock} 上没有网关在应答"))?;
+        // A connection and a request: two round trips.
+        let rtt_ms = (asked.elapsed().as_millis() / 2) as u32;
+        let Response::Hello { name, version, id } = answer else {
+            bail!("{sock} 的回答不像网关：{answer:?}");
+        };
+        let path = reach(&sock.ip().to_string()).path.into();
+        Ok(Gateway {
+            name,
+            address: addr.trim().to_owned(),
+            version,
+            id,
+            path,
+            rtt_ms: Some(rtt_ms),
+        })
+    }
+
+    fn gateway_call(&self, addr: &str, req: &Request, timeout: Duration) -> Result<Response> {
+        let sock = api::resolve(addr).with_context(|| format!("找不到网关 {addr}"))?;
+        api::call(sock, req, timeout).with_context(|| format!("网关 {addr} 没有应答"))
+    }
+
+    fn device_id(&self) -> String {
+        self.device.id.clone()
     }
 
     fn discover(&self, registered: &[Registered]) -> Result<Vec<Found>> {
@@ -638,6 +759,79 @@ impl Check {
 
     pub fn info(name: &'static str, detail: impl Into<String>, public: impl Into<String>) -> Check {
         Check::new(name, CheckState::Info, detail, public)
+    }
+}
+
+// --- Through the gateway ----------------------------------------------------
+
+/// What a refusal says, as a plain error.
+fn refusal(answer: Response) -> anyhow::Error {
+    match answer {
+        Response::Error { code, message, .. } => anyhow::anyhow!(stream::refused(code, &message)),
+        other => anyhow::anyhow!("网关的回答出乎意料：{other:?}"),
+    }
+}
+
+/// The consoles the gateway knows, with their sessions.
+pub fn gw_consoles(b: &dyn Backend, gateway: &str) -> Result<Vec<ConsoleInfo>> {
+    match b.gateway_call(gateway, &Request::Consoles, GATEWAY_TIMEOUT)? {
+        Response::Consoles { consoles } => Ok(consoles),
+        other => Err(refusal(other)),
+    }
+}
+
+/// Has the gateway wake a console and wait until it's ready. The gateway
+/// can't be stopped; `cancel` only drops the answer.
+pub fn gw_wake(b: &dyn Backend, gateway: &str, mac: &str, cancel: &AtomicBool) -> Result<(), WakeError> {
+    let answer = b
+        .gateway_call(gateway, &Request::Wake { mac: mac.into() }, GATEWAY_WAKE_TIMEOUT)
+        .map_err(|e| WakeError::Other(format!("{e:#}")));
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WakeError::Canceled);
+    }
+    match answer? {
+        Response::Woke { .. } => Ok(()),
+        Response::Error {
+            code: ErrorCode::NotReady,
+            ..
+        } => Err(WakeError::NotReady),
+        other => Err(WakeError::Other(refusal(other).to_string())),
+    }
+}
+
+/// Pairs the gateway with the console at `addr` (its LAN address).
+pub fn gw_register(b: &dyn Backend, gateway: &str, addr: &str, account: [u8; 8], pin: u32) -> Result<Registered, PairError> {
+    let req = Request::Register {
+        addr: addr.into(),
+        // The numeric form: the same 8 bytes, little-endian.
+        account_id: u64::from_le_bytes(account).to_string(),
+        pin: format!("{pin:08}"),
+    };
+    match b.gateway_call(gateway, &req, GATEWAY_PAIR_TIMEOUT) {
+        Ok(Response::Registered { mac, name }) => Ok(Registered {
+            mac,
+            name,
+            addr: Some(addr.into()),
+            login_pin: None,
+        }),
+        Ok(Response::Error {
+            code: ErrorCode::Rejected,
+            ..
+        }) => Err(PairError::Rejected),
+        Ok(Response::Error {
+            code: ErrorCode::NoAnswer,
+            ..
+        }) => Err(PairError::NoAnswer),
+        Ok(other) => Err(PairError::Other(refusal(other).to_string())),
+        Err(e) => Err(PairError::Other(format!("{e:#}"))),
+    }
+}
+
+/// Forget, End, LoginPin: done or why not.
+pub fn gw_ok(b: &dyn Backend, gateway: &str, req: &Request) -> Result<()> {
+    match b.gateway_call(gateway, req, GATEWAY_TIMEOUT)? {
+        Response::Ok => Ok(()),
+        other => Err(refusal(other)),
     }
 }
 

@@ -117,6 +117,49 @@ impl AppView {
     }
 
     fn gateway_card(&self, gw: Option<&Gateway>, cx: &mut Context<Self>) -> AnyElement {
+        if let (None, Some((addr, why))) = (gw, &self.gateway_down) {
+            let retrying = self.busy.gateway;
+            let addr = addr.clone();
+            return ui::card()
+                .debug_selector(|| "gateway-down".into())
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(16.))
+                .gap_y(px(12.))
+                .px(px(20.))
+                .py(px(16.))
+                .child(ui::icon_tile(gpui_kit_assets::IconName::Server, 40., t::warn()))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("网关 {addr} 连不上")),
+                        )
+                        .child(ui::small(format!(
+                            "{why}。下面先列出这台电脑在局域网里找到的 PS5；在外面要等网关连上才能串流。"
+                        ))),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            ui::secondary_button("gateway-retry", if retrying { "正在连接…" } else { "重试" })
+                                .loading(retrying)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.connect_gateway(addr.clone(), false, window, cx)
+                                })),
+                        )
+                        .child(
+                            ui::secondary_button("open-gateway", "切换网关")
+                                .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx))),
+                        ),
+                )
+                .into_any_element();
+        }
         let Some(gw) = gw else {
             return ui::card()
                 .debug_selector(|| "gateway-empty".into())
@@ -134,7 +177,7 @@ impl AppView {
                         .min_w(px(260.))
                         .child(div().font_weight(FontWeight::MEDIUM).child("还没连接网关"))
                         .child(ui::small(
-                            "现在只能在家里用：这台电脑直接在局域网里找 PS5、唤醒它。在外面串流要靠网关，网关程序还在开发（M1）。",
+                            "现在只能在家里用：这台电脑直接在局域网里找 PS5、唤醒它。在外面串流要先连上家里的网关。",
                         )),
                 )
                 .child(
@@ -189,14 +232,10 @@ impl AppView {
                     ))
                     .child(ui::stat(
                         "往返延迟",
-                        format!("{} ms", gw.path.rtt_ms()),
+                        gw.rtt_ms.map_or("--".to_owned(), |ms| format!("{ms} ms")),
                         t::text(),
                     ))
-                    .child(ui::stat(
-                        "家里上行",
-                        format!("{} Mbps", gw.uplink_mbps),
-                        t::text(),
-                    )),
+                    .child(ui::stat("网关版本", gw.version.clone(), t::text())),
             )
             .child(
                 ui::link("switch-gateway", "切换网关")
@@ -251,12 +290,7 @@ impl AppView {
             return actions
                 .child(
                     secondary(("end-session", ix), "结束会话").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.hosts[ix].kept_until = None;
-                            let name = this.hosts[ix].name.clone();
-                            this.notify(window, cx, format!("网关已结束{name}的会话"));
-                            cx.notify();
-                        },
+                        move |this, _, window, cx| this.end_kept(ix, window, cx),
                     )),
                 )
                 .child(
@@ -489,11 +523,8 @@ impl AppView {
     }
 
     fn close_takeover(&mut self, cx: &mut Context<Self>) {
-        // Once the gateway is ending the other stream there is no going back.
-        if self.busy.taking.is_none() {
-            self.takeover = None;
-            cx.notify();
-        }
+        self.takeover = None;
+        cx.notify();
     }
 
     /// "客厅 PS5 正在被另一台设备使用" over the hosts page (FR-GW-05).
@@ -503,30 +534,26 @@ impl AppView {
         let Some(other) = h.in_use_by.clone() else {
             return div().into_any_element();
         };
-        let taking = self.busy.taking.is_some_and(|(t, _)| t == ix);
         let played = if other.minutes == 0 {
             "刚开始串流".to_owned()
         } else {
             format!("已串流 {} 分钟", other.minutes)
         };
-        let footer = if taking {
-            ui::busy_row(format!("正在接管，{} 的串流马上结束", other.device)).into_any_element()
-        } else {
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(
-                    ui::secondary_button("takeover-cancel", "取消")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_takeover(cx))),
-                )
-                .child(
-                    ui::primary_button("takeover-confirm", "接管")
-                        .h(px(36.))
-                        .px(px(16.))
-                        .on_click(cx.listener(move |this, _, _, cx| this.confirm_takeover(ix, cx))),
-                )
-                .into_any_element()
-        };
+        // The gateway ends the other stream as ours starts: the connecting
+        // page takes it from here.
+        let footer = h_flex()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                ui::secondary_button("takeover-cancel", "取消")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_takeover(cx))),
+            )
+            .child(
+                ui::primary_button("takeover-confirm", "接管")
+                    .h(px(36.))
+                    .px(px(16.))
+                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_takeover(ix, window, cx))),
+            );
         ui::dialog(
             "takeover",
             480.,

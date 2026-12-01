@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A Remote Play stream straight from the console (direct mode, without a
-//! gateway yet), at home or through a tunnel such as a Tailscale subnet
-//! router: chiaki's session; FFmpeg decoding on a thread of its own, so
-//! chiaki's receive thread never waits on it; the jitter buffer; the
+//! A Remote Play stream, straight from the console (chiaki's session, at home
+//! or through a tunnel such as a Tailscale subnet router) or through the
+//! home gateway (`gateway`: gwproto's link); FFmpeg decoding on a thread of
+//! its own, so receiving never waits on it; the jitter buffer; the
 //! picture on our own Vulkan plane over GPUI's window with the frame rate
 //! and latency in its corner (the latency is our own ping to the console);
 //! frame synthesis (T1: pictures in between, predictions for missing ones);
 //! sound and the gamepad through SDL3; and the keyboard from the app as a
 //! stand-in gamepad.
 //!
-//! Not here yet: break detection and the input watchdog, the egui overlay.
+//! Breaks, the input watchdog and keeping the session belong to the gateway
+//! (direct streams have none). Not here yet: the egui overlay.
 
+mod gateway;
 mod hud;
 mod jitter;
 pub mod keys;
@@ -32,6 +34,7 @@ use chiaki::controller::{Button, ControllerState};
 use chiaki::session::{AudioHeader, Event, Handler, Session, SessionConfig, VideoProfile, VideoSample};
 
 use native::{DecodeError, Decoded, Decoder, Opus, Sdl};
+pub use gateway::{Device, InUse, Via, refused};
 pub use profile::{Path, Quality};
 pub use synth::Synthesis;
 pub use video::Surface;
@@ -50,6 +53,8 @@ pub struct StreamRequest {
     pub display_hz: u32,
     /// Where to show the picture; None decodes without showing (X11, tests).
     pub surface: Option<Surface>,
+    /// Through the home gateway; None: straight from the console.
+    pub via: Option<Via>,
 }
 
 /// How the backend found the way to the console.
@@ -68,6 +73,10 @@ pub struct StreamInfo {
     pub mtu: Option<u32>,
     /// What synthesis the stream got.
     pub synthesis: Synthesis,
+    /// Through the gateway: `path` is the way to it, and `profile` what it
+    /// asked the console for (it may change: a step down, a rejoined
+    /// session's own).
+    pub gateway: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +93,18 @@ pub enum StreamEvent {
     PinNeeded { incorrect: bool },
     /// The session is over; with the reason if it was not ours to end.
     Ended(Option<String>),
+    /// Nothing from the gateway for a second; it keeps trying (and keeps
+    /// the console session).
+    Interrupted,
+    /// The gateway is back after `Interrupted`.
+    Resumed,
+    /// Another device took the console (through the gateway).
+    TakenOver { by: String },
+    /// The way to the gateway can't carry the stream; `Stream::step_down`
+    /// restarts it at `to` ("720p · 60 帧 · 6 Mbps · HEVC").
+    SuggestDowngrade { to: String, measured_kbps: u32 },
+    /// The console session restarts at a new profile.
+    Rebuilding { to: String },
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -164,6 +185,14 @@ pub trait Stream: Send + Sync {
     fn set_hud(&self, text: Option<String>);
     /// Answers `StreamEvent::PinNeeded`: 4 digits.
     fn set_login_pin(&self, pin: &str);
+    /// Through a gateway: carry on from a fresh socket now, as after a
+    /// network change (the link also keeps trying by itself).
+    fn retry(&self) {}
+    /// Takes up `StreamEvent::SuggestDowngrade`.
+    fn step_down(&self) {}
+    /// Through a gateway: when this stream is dropped, end the console
+    /// session too instead of leaving the gateway to keep it.
+    fn end_session(&self) {}
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -177,11 +206,42 @@ struct Input {
     sent: Option<Pad>,
 }
 
+/// Where the stream comes from, and where input and keyframe requests go.
+#[derive(Clone)]
+enum Upstream {
+    Console(Arc<Session>),
+    Gateway(Arc<gateway::Gw>),
+}
+
+impl Upstream {
+    fn set_input(&self, pad: Pad) -> Result<()> {
+        match self {
+            Upstream::Console(s) => Ok(s.set_controller_state(&pad.controller())?),
+            Upstream::Gateway(g) => {
+                g.set_input(pad);
+                Ok(())
+            }
+        }
+    }
+
+    fn request_keyframe(&self) {
+        match self {
+            Upstream::Console(s) => {
+                if let Err(e) = s.request_idr() {
+                    log::warn!("asking for a keyframe: {e}");
+                }
+            }
+            Upstream::Gateway(g) => g.request_keyframe(),
+        }
+    }
+}
+
 struct Shared {
+    info: Mutex<StreamInfo>,
     events: Mutex<Vec<StreamEvent>>,
     plane: Arc<Plane>,
     showing: bool,
-    session: Mutex<Option<Arc<Session>>>,
+    upstream: Mutex<Option<Upstream>>,
     input: Mutex<Input>,
     audio_spec: Mutex<Option<AudioHeader>>,
     audio: Mutex<Option<native::AudioOut>>,
@@ -230,13 +290,52 @@ impl Shared {
         if input.sent == Some(merged) {
             return;
         }
-        let session = lock(&self.session).clone();
-        if let Some(s) = session {
-            match s.set_controller_state(&merged.controller()) {
+        let upstream = lock(&self.upstream).clone();
+        if let Some(u) = upstream {
+            match u.set_input(merged) {
                 Ok(()) => input.sent = Some(merged),
                 Err(e) => log::warn!("sending input: {e}"),
             }
         }
+    }
+
+    /// Hands a sample to the decoder; false if it has no room (the caller
+    /// reports the frame lost).
+    fn queue(&self, decode: &SyncSender<Sample>, bytes: &[&[u8]], frame_index: u16) -> bool {
+        let mut data = lock(&self.pool).pop().unwrap_or_default();
+        data.clear();
+        for b in bytes {
+            data.extend_from_slice(b);
+        }
+        match decode.try_send(Sample { data, frame_index }) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => true,
+            Err(TrySendError::Full(_)) => {
+                if self.overrun.fetch_add(1, Ordering::Relaxed) == 0 {
+                    log::warn!("the decoder falls behind; dropping frames");
+                }
+                false
+            }
+        }
+    }
+
+    /// Plays one Opus frame.
+    fn play(&self, opus: &mut Option<Opus>, packet: &[u8]) {
+        let Some(pcm) = opus.as_mut().and_then(|o| o.decode(packet)) else {
+            return;
+        };
+        if let Some(out) = lock(&self.audio).as_ref() {
+            out.put(pcm);
+        }
+    }
+
+    /// The console said what sound it sends.
+    fn audio_header(&self, header: AudioHeader) -> Option<Opus> {
+        let opus = Opus::new(header.rate, header.channels);
+        if opus.is_none() {
+            log::warn!("no Opus decoder for {header:?}");
+        }
+        *lock(&self.audio_spec) = Some(header);
+        opus
     }
 
     fn shown(&self) -> u64 {
@@ -269,7 +368,6 @@ struct Sink {
     shared: Arc<Shared>,
     decode: SyncSender<Sample>,
     opus: Option<Opus>,
-    overrun_warned: bool,
 }
 
 impl Handler for Sink {
@@ -304,44 +402,17 @@ impl Handler for Sink {
         if sample.frames_lost > 0 {
             s.lost.fetch_add(sample.frames_lost as u64, Ordering::Relaxed);
         }
-        let mut data = lock(&s.pool).pop().unwrap_or_default();
-        data.clear();
-        data.extend_from_slice(sample.data);
-        match self.decode.try_send(Sample {
-            data,
-            frame_index: sample.frame_index,
-        }) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => true,
-            Err(TrySendError::Full(_)) => {
-                // Reported as corrupt: the console repairs the references.
-                s.overrun.fetch_add(1, Ordering::Relaxed);
-                if !self.overrun_warned {
-                    self.overrun_warned = true;
-                    log::warn!("the decoder falls behind; dropping frames");
-                }
-                false
-            }
-        }
+        // Without room it's reported as corrupt: the console repairs the
+        // references.
+        s.queue(&self.decode, &[sample.data], sample.frame_index)
     }
 
     fn audio_header(&mut self, header: AudioHeader) {
-        self.opus = Opus::new(header.rate, header.channels);
-        if self.opus.is_none() {
-            log::warn!("no Opus decoder for {header:?}");
-        }
-        *lock(&self.shared.audio_spec) = Some(header);
+        self.opus = self.shared.audio_header(header);
     }
 
     fn audio_frame(&mut self, packet: &[u8]) {
-        let Some(opus) = self.opus.as_mut() else {
-            return;
-        };
-        let Some(pcm) = opus.decode(packet) else {
-            return;
-        };
-        if let Some(out) = lock(&self.shared.audio).as_ref() {
-            out.put(pcm);
-        }
+        self.shared.play(&mut self.opus, packet);
     }
 }
 
@@ -398,9 +469,9 @@ fn decode_thread(shared: Arc<Shared>, samples: Receiver<Sample>, mut decoder: De
                 log::warn!("decoding: {e}");
                 if last_idr.is_none_or(|at| at.elapsed() >= IDR_EVERY) {
                     last_idr = Some(Instant::now());
-                    let session = lock(&s.session).clone();
-                    if let Some(Err(e)) = session.map(|s| s.request_idr()) {
-                        log::warn!("asking for a keyframe: {e}");
+                    let upstream = lock(&s.upstream).clone();
+                    if let Some(u) = upstream {
+                        u.request_keyframe();
                     }
                 }
             }
@@ -485,7 +556,6 @@ fn ping_thread(shared: Arc<Shared>, addr: String) {
 }
 
 pub struct LiveStream {
-    info: StreamInfo,
     shared: Arc<Shared>,
     video: Option<JoinHandle<()>>,
     sdl: Option<JoinHandle<()>>,
@@ -493,33 +563,33 @@ pub struct LiveStream {
     decode: Option<JoinHandle<()>>,
 }
 
-impl LiveStream {
-    /// Logs in to the console and starts streaming at the profile the
-    /// request and the way to the console call for. Blocks briefly (resolves
-    /// the address, starts chiaki's threads); progress comes as events.
-    pub fn start(req: StreamRequest, reach: Reach, log: Arc<Log>) -> Result<LiveStream> {
-        let saved = consoles::store::load(&req.mac)?;
-        let profile = profile::pick(reach.path, req.quality);
-        let synthesis = req.synthesis.on_screen(req.display_hz, profile.max_fps);
-        let mut config = SessionConfig::new(req.addr.clone(), saved.host.clone(), profile);
-        config.mtu = reach.mtu;
-        config.recv_buffer = Some(RECV_BUFFER);
-        let decoder = Decoder::new(profile.codec.is_hevc()).with_context(|| {
-            let codec = if profile.codec.is_hevc() { "HEVC" } else { "H.264" };
+/// What both kinds of stream start from: the decoder on its thread, the
+/// plane, and what the threads share. The upstream comes after.
+struct Pipeline {
+    shared: Arc<Shared>,
+    to_decoder: SyncSender<Sample>,
+    decode: JoinHandle<()>,
+}
+
+impl Pipeline {
+    fn new(req: &StreamRequest, info: StreamInfo, expect: Option<(u32, u32)>) -> Result<Pipeline> {
+        let hevc = info.profile.codec.is_hevc();
+        let decoder = Decoder::new(hevc).with_context(|| {
+            let codec = if hevc { "HEVC" } else { "H.264" };
             format!("FFmpeg has no {codec} decoder; install an FFmpeg build with it")
         })?;
         let (to_decoder, samples) = std::sync::mpsc::sync_channel(DECODE_QUEUE);
-
         let shared = Arc::new(Shared {
+            info: Mutex::new(info),
             events: Mutex::default(),
             plane: Arc::new(Plane::new(
-                profile.max_fps,
+                info.profile.max_fps,
                 req.jitter_cap,
-                synthesis,
-                Some((profile.width, profile.height)),
+                info.synthesis,
+                expect,
             )),
             showing: req.surface.is_some(),
-            session: Mutex::default(),
+            upstream: Mutex::default(),
             input: Mutex::default(),
             audio_spec: Mutex::default(),
             audio: Mutex::default(),
@@ -545,38 +615,30 @@ impl LiveStream {
                 decode_ns: 0,
             }),
         });
-        let sink = Sink {
-            shared: shared.clone(),
-            decode: to_decoder,
-            opus: None,
-            overrun_warned: false,
-        };
-        let mut session =
-            Session::new(&config, log, Box::new(sink)).context("setting up the session")?;
         let for_decoder = shared.clone();
         let decode = std::thread::Builder::new()
             .name("decode".into())
             .spawn(move || decode_thread(for_decoder, samples, decoder))
             .context("starting the decoder thread")?;
-        session.start().context("starting the session")?;
-        *lock(&shared.session) = Some(Arc::new(session));
+        Ok(Pipeline {
+            shared,
+            to_decoder,
+            decode,
+        })
+    }
 
+    /// The upstream is in: the picture, the gamepad and (straight from the
+    /// console) the ping.
+    fn run(self, surface: Option<Surface>, ping: Option<String>) -> Result<LiveStream> {
+        let shared = self.shared;
         let mut stream = LiveStream {
-            info: StreamInfo {
-                path: reach.path,
-                profile,
-                mtu: reach.mtu,
-                synthesis: if req.surface.is_some() { synthesis } else { Synthesis::Off },
-            },
             shared: shared.clone(),
             video: None,
             sdl: None,
             ping: None,
-            decode: Some(decode),
+            decode: Some(self.decode),
         };
-        stream.video = req
-            .surface
-            .map(|s| video::spawn(s, shared.plane.clone()));
+        stream.video = surface.map(|s| video::spawn(s, shared.plane.clone()));
         let for_sdl = shared.clone();
         stream.sdl = Some(
             std::thread::Builder::new()
@@ -584,13 +646,48 @@ impl LiveStream {
                 .spawn(move || sdl_thread(for_sdl))
                 .context("starting the gamepad thread")?,
         );
-        let (for_ping, addr) = (shared.clone(), req.addr.clone());
-        stream.ping = Some(
-            std::thread::Builder::new()
-                .name("ping".into())
-                .spawn(move || ping_thread(for_ping, addr))
-                .context("starting the ping thread")?,
-        );
+        if let Some(addr) = ping {
+            let for_ping = shared.clone();
+            stream.ping = Some(
+                std::thread::Builder::new()
+                    .name("ping".into())
+                    .spawn(move || ping_thread(for_ping, addr))
+                    .context("starting the ping thread")?,
+            );
+        }
+        Ok(stream)
+    }
+}
+
+impl LiveStream {
+    /// Logs in to the console and starts streaming at the profile the
+    /// request and the way to the console call for. Blocks briefly (resolves
+    /// the address, starts chiaki's threads); progress comes as events.
+    pub fn start(req: StreamRequest, reach: Reach, log: Arc<Log>) -> Result<LiveStream> {
+        let saved = consoles::store::load(&req.mac)?;
+        let profile = profile::pick(reach.path, req.quality);
+        let synthesis = req.synthesis.on_screen(req.display_hz, profile.max_fps);
+        let mut config = SessionConfig::new(req.addr.clone(), saved.host.clone(), profile);
+        config.mtu = reach.mtu;
+        config.recv_buffer = Some(RECV_BUFFER);
+        let info = StreamInfo {
+            path: reach.path,
+            profile,
+            mtu: reach.mtu,
+            synthesis: if req.surface.is_some() { synthesis } else { Synthesis::Off },
+            gateway: false,
+        };
+        let pipeline = Pipeline::new(&req, info, Some((profile.width, profile.height)))?;
+        let sink = Sink {
+            shared: pipeline.shared.clone(),
+            decode: pipeline.to_decoder.clone(),
+            opus: None,
+        };
+        let mut session =
+            Session::new(&config, log, Box::new(sink)).context("setting up the session")?;
+        session.start().context("starting the session")?;
+        *lock(&pipeline.shared.upstream) = Some(Upstream::Console(Arc::new(session)));
+        let stream = pipeline.run(req.surface, Some(req.addr.clone()))?;
         log::info!(
             "streaming from {} ({}, MTU {}) at {}x{}@{} {:?} {} kbit/s, jitter buffer up to {:?}, synthesis {:?} ({} Hz screen)",
             req.addr,
@@ -611,7 +708,7 @@ impl LiveStream {
 
 impl Stream for LiveStream {
     fn info(&self) -> StreamInfo {
-        self.info
+        *lock(&self.shared.info)
     }
 
     fn events(&self) -> Vec<StreamEvent> {
@@ -654,6 +751,13 @@ impl Stream for LiveStream {
             decoded: s.decoded.load(Ordering::Relaxed),
             decode_ns: s.decode_ns.load(Ordering::Relaxed),
         };
+        // Through a gateway, the link measures the round trip.
+        if let Some(Upstream::Gateway(g)) = lock(&s.upstream).as_ref()
+            && let Some(rtt) = g.rtt()
+        {
+            *lock(&s.rtt) = Some((rtt, now.at));
+        }
+        let synthesis = lock(&s.info).synthesis;
         let mut last = lock(&s.last);
         let secs = now.at.duration_since(last.at).as_secs_f32().max(1e-3);
         let pictures = now.decoded.saturating_sub(last.decoded);
@@ -678,7 +782,7 @@ impl Stream for LiveStream {
             rtt_ms: lock(&s.rtt)
                 .filter(|&(_, at)| now.at.saturating_duration_since(at) < RTT_STALE)
                 .map(|(rtt, _)| rtt.as_secs_f32() * 1000.0),
-            made_share: (self.info.synthesis != Synthesis::Off).then(|| {
+            made_share: (synthesis != Synthesis::Off).then(|| {
                 now.made.saturating_sub(last.made) as f32 / shown.max(1) as f32
             }),
         };
@@ -691,11 +795,32 @@ impl Stream for LiveStream {
     }
 
     fn set_login_pin(&self, pin: &str) {
-        let session = lock(&self.shared.session).clone();
-        match session.map(|s| s.set_login_pin(pin)) {
-            Some(Ok(())) => log::info!("sent the login passcode"),
-            Some(Err(e)) => log::warn!("sending the login passcode: {e}"),
+        let upstream = lock(&self.shared.upstream).clone();
+        match upstream {
+            Some(Upstream::Console(s)) => match s.set_login_pin(pin) {
+                Ok(()) => log::info!("sent the login passcode"),
+                Err(e) => log::warn!("sending the login passcode: {e}"),
+            },
+            Some(Upstream::Gateway(g)) => g.set_login_pin(pin),
             None => log::warn!("no session to send the login passcode to"),
+        }
+    }
+
+    fn retry(&self) {
+        if let Some(Upstream::Gateway(g)) = lock(&self.shared.upstream).as_ref() {
+            g.retry();
+        }
+    }
+
+    fn step_down(&self) {
+        if let Some(Upstream::Gateway(g)) = lock(&self.shared.upstream).as_ref() {
+            g.step_down();
+        }
+    }
+
+    fn end_session(&self) {
+        if let Some(Upstream::Gateway(g)) = lock(&self.shared.upstream).as_ref() {
+            g.end_on_close();
         }
     }
 }
@@ -709,26 +834,30 @@ impl Drop for LiveStream {
         if let Some(v) = self.video.take() {
             let _ = v.join();
         }
-        // Taking the session out of `shared` also breaks the cycle through
+        // Taking the upstream out of `shared` also breaks the cycle through
         // the sink, which holds `shared`.
-        let session = lock(&s.session).take();
-        if let Some(session) = &session {
+        let upstream = lock(&s.upstream).take();
+        if let Some(Upstream::Console(session)) = &upstream {
             // Release everything before saying goodbye.
             let _ = session.set_controller_state(&ControllerState::idle());
             session.stop();
         }
         let threads = [self.sdl.take(), self.ping.take()];
         let decode = self.decode.take();
-        // chiaki says goodbye to the console and joins its threads; that can
-        // take a second, so not on the app's thread.
+        // chiaki says goodbye to the console and joins its threads, the
+        // gateway link says goodbye and joins its own; that can take a
+        // second, so not on the app's thread.
         std::thread::spawn(move || {
             for t in threads.into_iter().flatten() {
                 let _ = t.join();
             }
             let started = Instant::now();
-            drop(session);
+            match upstream {
+                Some(Upstream::Gateway(g)) => g.close(),
+                other => drop(other),
+            }
             log::debug!("session closed in {:?}", started.elapsed());
-            // The session's sink held the decoder's queue; it ends now.
+            // The sink held the decoder's queue; it ends now.
             if let Some(d) = decode {
                 let _ = d.join();
             }
@@ -762,6 +891,7 @@ mod tests {
             synthesis: Synthesis::Conceal,
             display_hz: 60,
             surface: None,
+            via: None,
         };
         let stream = LiveStream::start(req, reach, Arc::new(Log::new())).unwrap();
         let start = Instant::now();

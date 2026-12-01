@@ -77,6 +77,17 @@ enum Command {
         #[arg(long)]
         mac: String,
     },
+    /// Save the console user's login passcode with the pairing (given when
+    /// the console asks); without --pin, forget it.
+    LoginPin {
+        #[command(flatten)]
+        remote: Remote,
+        #[arg(long)]
+        mac: String,
+        /// 4 digits.
+        #[arg(long)]
+        pin: Option<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -158,6 +169,7 @@ fn main() -> Result<()> {
         }
         Command::Forget { remote, mac } => call(&remote, Request::Forget { mac }, 5).map(|_| ()),
         Command::End { remote, mac } => call(&remote, Request::End { mac }, 5).map(|_| ()),
+        Command::LoginPin { remote, mac, pin } => call(&remote, Request::LoginPin { mac, pin }, 5).map(|_| ()),
     }
 }
 
