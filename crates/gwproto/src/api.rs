@@ -11,6 +11,7 @@
 //! There is no authentication (FR-CON-05): whoever reaches the gateway, at
 //! home or through the tailnet, may use it.
 
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -97,6 +98,45 @@ pub struct StreamRequest {
     pub keep_minutes: Option<u32>,
 }
 
+/// A pairing made on another device (the client's, `probe`'s), handed to
+/// the gateway to keep (`Request::Import`): the same Remote Play keys then
+/// work from both. They are secret, so this prints without them, and the
+/// gateway never sends a pairing back.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pairing {
+    /// 12 hex digits.
+    pub mac: String,
+    /// The console's name.
+    pub name: String,
+    /// chiaki's target: the console and its firmware generation.
+    pub target: u32,
+    /// 16 bytes, hex.
+    pub regist_key: String,
+    pub rp_key_type: u32,
+    /// 16 bytes, hex.
+    pub rp_key: String,
+    pub console_pin: u32,
+    /// Where it was paired.
+    #[serde(default)]
+    pub addr: Option<String>,
+    /// The console user's login passcode, if remembered there.
+    #[serde(default)]
+    pub login_pin: Option<String>,
+}
+
+impl fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pairing")
+            .field("mac", &self.mac)
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("addr", &self.addr)
+            .field("keys", &"<secret>")
+            .field("login_pin", &self.login_pin.as_ref().map(|_| "<secret>"))
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -110,6 +150,13 @@ pub enum Request {
         /// Base64 as chiaki-ng shows it, or the numeric user ID.
         account_id: String,
         pin: String,
+    },
+    /// Keeps a pairing made elsewhere, so the gateway needn't pair again.
+    /// One the gateway has already is `AlreadyPaired` unless `replace`.
+    Import {
+        pairing: Pairing,
+        #[serde(default)]
+        replace: bool,
     },
     Forget { mac: String },
     /// Saves the console user's login passcode with the gateway's pairing
@@ -168,6 +215,8 @@ pub enum ErrorCode {
     Rejected,
     /// Pairing: the console didn't answer.
     NoAnswer,
+    /// Import: the gateway has its own pairing with that console.
+    AlreadyPaired,
     Internal,
 }
 
@@ -379,6 +428,40 @@ mod tests {
         let m = ClientMsg::Lost { first: 3, last: 5 };
         assert_eq!(decode::<ClientMsg>(&encode(&m)), Some(m));
         assert_eq!(decode::<ClientMsg>(b"{\"t\":\"nope\"}"), None);
+    }
+
+    #[test]
+    fn a_pairing_prints_without_its_keys() {
+        let p = Pairing {
+            mac: "aabbccddeeff".into(),
+            name: "PS5-123".into(),
+            target: 1_000_100,
+            regist_key: format!("3061316232633364{}", "0".repeat(16)),
+            rp_key_type: 2,
+            rp_key: "ab".repeat(16),
+            console_pin: 0,
+            addr: Some("192.168.1.23".into()),
+            login_pin: Some("0427".into()),
+        };
+        let req = Request::Import {
+            pairing: p.clone(),
+            replace: false,
+        };
+        let shown = format!("{req:?}");
+        assert!(shown.contains("PS5-123"), "{shown}");
+        for secret in [&p.regist_key, &p.rp_key, "0427"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        let line = String::from_utf8(encode(&req)).unwrap();
+        assert!(line.starts_with(r#"{"op":"import","pairing":{"mac":"aabbccddeeff""#), "{line}");
+        assert_eq!(decode::<Request>(line.as_bytes()), Some(req));
+        // Older senders leave out what has a default.
+        let bare = r#"{"op":"import","pairing":{"mac":"m","name":"n","target":1,"regist_key":"k","rp_key_type":2,"rp_key":"r","console_pin":0}}"#;
+        let Some(Request::Import { pairing, replace }) = decode::<Request>(bare.as_bytes()) else {
+            panic!("{bare}");
+        };
+        assert!(!replace);
+        assert_eq!((pairing.addr, pairing.login_pin), (None, None));
     }
 
     #[test]

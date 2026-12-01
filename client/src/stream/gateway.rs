@@ -450,6 +450,7 @@ pub fn refused(code: ErrorCode, message: &str) -> String {
         ErrorCode::Console if message.contains("rest mode") => "PS5 在待机，要先唤醒".into(),
         ErrorCode::InUse => "另一台设备正在用这台 PS5".into(),
         ErrorCode::NotReady => "PS5 30 秒内没有醒来".into(),
+        ErrorCode::AlreadyPaired => "网关已经和这台 PS5 配对过了".into(),
         _ => format!("网关拒绝了：{message}"),
     }
 }

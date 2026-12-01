@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The control port: JSON requests and responses, one per line, over TCP.
 //! Each connection gets a thread; a slow request (waking a console) only
-//! holds up its own connection.
+//! holds up its own connection. A connection that starts with an HTTP
+//! request is the ops page's (`http`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -11,6 +12,7 @@ use std::time::Duration;
 use gwproto::api::{self, ErrorCode, MAX_LINE, Request, Response};
 
 use crate::gateway::Gateway;
+use crate::http;
 use crate::media::allowed_peer;
 
 pub fn bind(port: u16) -> std::io::Result<TcpListener> {
@@ -44,6 +46,10 @@ pub fn serve(listener: TcpListener, gateway: Arc<Gateway>) {
 
 fn connection(conn: TcpStream, gateway: &Gateway) -> std::io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut first = [0u8; 1];
+    if conn.peek(&mut first)? > 0 && http::looks_like_http(&first) {
+        return http::serve(conn, gateway);
+    }
     let mut writer = conn.try_clone()?;
     let mut reader = BufReader::new(conn);
     loop {

@@ -87,6 +87,23 @@ impl Directory {
             .collect()
     }
 
+    /// Whether discovery is running at all.
+    pub fn discovering(&self) -> bool {
+        self._discovery.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// When any console last answered discovery.
+    pub fn last_answer(&self) -> Option<Instant> {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.values().map(|s| s.at).max()
+    }
+
+    /// When this console last answered, however long ago.
+    pub fn last_seen(&self, mac: &str) -> Option<Instant> {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.get(mac).map(|s| s.at)
+    }
+
     /// Where to reach a paired console: where discovery saw it, else where
     /// it was paired.
     pub fn addr(&self, mac: &str, paired_at: Option<&str>) -> Option<String> {

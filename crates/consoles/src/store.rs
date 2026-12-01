@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use chiaki::regist::RegisteredHost;
 use chiaki::sys;
+use gwproto::api::Pairing;
 
 /// A stored registration.
 pub struct Saved {
@@ -24,6 +25,76 @@ pub struct Saved {
     /// unlocks without asking. Digits as typed (it may start with 0).
     pub login_pin: Option<String>,
     pub path: PathBuf,
+}
+
+impl Saved {
+    /// The pairing as it goes to a gateway (`Request::Import`), keys and
+    /// all: only for sending there.
+    pub fn to_wire(&self) -> Pairing {
+        Pairing {
+            mac: self.host.mac_hex(),
+            name: self.host.server_nickname.clone(),
+            target: self.host.target,
+            regist_key: hex(&self.host.regist_key),
+            rp_key_type: self.host.rp_key_type,
+            rp_key: hex(&self.host.rp_key),
+            console_pin: self.host.console_pin,
+            addr: self.addr.clone(),
+            login_pin: self.login_pin.clone(),
+        }
+    }
+}
+
+/// A registration and what goes with it, before it is saved.
+pub struct Record {
+    pub host: RegisteredHost,
+    pub addr: Option<String>,
+    pub login_pin: Option<String>,
+}
+
+/// A pairing another device sent, checked as strictly as a file is read.
+/// Its text ends up in a `key = value` file, so nothing in it may start a
+/// line of its own.
+pub fn from_wire(p: &Pairing) -> Result<Record> {
+    let mac = normalize_mac(&p.mac)?;
+    let server_mac = unhex(&mac).ok_or_else(|| anyhow!("not a MAC address: {:?}", p.mac))?;
+    let regist_key = unhex(p.regist_key.trim()).ok_or_else(|| anyhow!("regist_key: 32 hex digits"))?;
+    let rp_key = unhex(p.rp_key.trim()).ok_or_else(|| anyhow!("rp_key: 32 hex digits"))?;
+    let addr = match p.addr.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) if a.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-_[]%".contains(&b)) => {
+            Some(a.to_owned())
+        }
+        Some(_) => bail!("addr: an IP address or host name"),
+        None => None,
+    };
+    let login_pin = match p.login_pin.as_deref() {
+        Some(pin) => Some(
+            parse_login_pin(pin)
+                .ok_or_else(|| anyhow!("login_pin: 4 digits"))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let name = p
+        .name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    Ok(Record {
+        host: RegisteredHost {
+            target: p.target,
+            server_mac,
+            server_nickname: name,
+            regist_key,
+            rp_key_type: p.rp_key_type,
+            rp_key,
+            console_pin: p.console_pin,
+        },
+        addr,
+        login_pin,
+    })
 }
 
 /// A PS5 login passcode: 4 digits. Returns it trimmed.
@@ -81,6 +152,17 @@ impl Store {
 
     pub fn save(&self, host: &RegisteredHost, addr: &str) -> Result<PathBuf> {
         save_in(&self.dir, host, addr, None)
+    }
+
+    /// Saves a registration with its address and login passcode, as
+    /// another device had them; it replaces one for the same console.
+    pub fn save_record(&self, record: &Record) -> Result<PathBuf> {
+        save_in(
+            &self.dir,
+            &record.host,
+            record.addr.as_deref().unwrap_or(""),
+            record.login_pin.as_deref(),
+        )
     }
 
     pub fn forget(&self, mac: &str) -> Result<bool> {
@@ -408,6 +490,56 @@ mod tests {
         store.save(&sample(), "10.0.0.2").unwrap();
         assert_eq!(store.load("70662a1b2c3d").unwrap().login_pin, None);
         fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_pairing_crosses_to_another_store_whole() {
+        let tmp = std::env::temp_dir().join(format!("consoles-store-wire-{}", std::process::id()));
+        let here = Store::at(tmp.join("client"));
+        let gateway = Store::at(tmp.join("gateway"));
+        here.save(&sample(), "192.168.1.23").unwrap();
+        here.set_login_pin("70662a1b2c3d", Some("0427")).unwrap();
+
+        let wire = here.load("70662a1b2c3d").unwrap().to_wire();
+        let record = from_wire(&wire).unwrap();
+        let path = gateway.save_record(&record).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let there = gateway.load("70662a1b2c3d").unwrap();
+        assert_eq!(there.host, sample());
+        assert_eq!(there.addr.as_deref(), Some("192.168.1.23"));
+        assert_eq!(there.login_pin.as_deref(), Some("0427"));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_pairing_from_the_wire_is_checked() {
+        let good = Saved {
+            host: sample(),
+            addr: Some("10.0.0.2".into()),
+            login_pin: None,
+            path: PathBuf::new(),
+        }
+        .to_wire();
+        assert!(from_wire(&good).is_ok());
+        let bad = |change: fn(&mut Pairing)| {
+            let mut p = good.clone();
+            change(&mut p);
+            from_wire(&p).is_err()
+        };
+        assert!(bad(|p| p.mac = "70662a1b2c".into()));
+        assert!(bad(|p| p.regist_key.truncate(30)));
+        assert!(bad(|p| p.rp_key = "zz".repeat(16)));
+        assert!(bad(|p| p.login_pin = Some("123".into())));
+        // Nothing may add a line to the file.
+        assert!(bad(|p| p.addr = Some("10.0.0.2\nrp_key = 00".into())));
+        let mut p = good.clone();
+        p.name = "客厅\nrp_key = 00".into();
+        assert_eq!(from_wire(&p).unwrap().host.server_nickname, "客厅 rp_key = 00");
+        p.addr = Some(" ".into());
+        assert_eq!(from_wire(&p).unwrap().addr, None);
     }
 
     #[test]

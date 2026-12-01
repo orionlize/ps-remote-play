@@ -93,16 +93,28 @@ impl AppView {
         body = body.child(self.gateway_card(gw, cx));
 
         let primary = self.primary_host();
+        let (title, hint) = match gw {
+            None => (
+                "还没有配对的主机",
+                "每台 PS5 配对一次，以后就能从这里唤醒和连接。配对时 PS5 要开着，和这台电脑在同一个局域网里。",
+            ),
+            Some(_) if self.hosts.iter().any(|h| h.local_pairing) => (
+                "网关还没有配对的主机",
+                "这台电脑配对过的 PS5 连上网关就会自动同步过去，不用在 PS5 上再输一次 PIN；没同步成的点下面的「同步到网关」再试。",
+            ),
+            Some(_) => (
+                "网关还没有配对的主机",
+                "每台 PS5 经网关配对一次，以后在外面也能唤醒和连接。配对时 PS5 要开着，和网关在同一个局域网里。",
+            ),
+        };
         body = match primary {
             Some(ix) => body.child(self.host_card(ix, gw, cx)),
             None => body.child(
                 ui::card()
                     .gap(px(12.))
                     .p(px(24.))
-                    .child(ui::section_title("还没有配对的主机"))
-                    .child(ui::muted(
-                        "每台 PS5 配对一次，以后就能从这里唤醒和连接。配对时 PS5 要开着，和这台电脑在同一个局域网里。",
-                    ))
+                    .child(ui::section_title(title))
+                    .child(ui::muted(hint))
                     .child(h_flex().child(
                         ui::primary_button("pair-first", "配对新主机").on_click(cx.listener(
                             |this, _, window, cx| this.open_pair(None, window, cx),
@@ -479,11 +491,21 @@ impl AppView {
         let (state, _, _) = self.host_state(ix);
         let meta = if h.paired {
             format!("{} · {state} · 已配对", h.addr)
+        } else if h.local_pairing {
+            format!("{} · {state} · 这台电脑配对过，网关还没有", h.addr)
         } else {
             format!("{} · {state} · 还没配对", h.addr)
         };
         let action = if h.paired {
             self.host_actions(ix, 36., cx).into_any_element()
+        } else if h.local_pairing {
+            let this_one = self.busy.syncing.is_some() && self.busy.syncing == h.mac;
+            ui::secondary_button(("sync-host", ix), if this_one { "正在同步…" } else { "同步到网关" })
+                .loading(this_one)
+                .disabled(self.busy.syncing.is_some() && !this_one)
+                .tooltip("把这台电脑上的配对交给网关保存，网关不用再和 PS5 配对一次")
+                .on_click(cx.listener(move |this, _, window, cx| this.sync_pairing(ix, window, cx)))
+                .into_any_element()
         } else {
             ui::secondary_button(("pair-host", ix), "配对")
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -659,10 +681,30 @@ impl AppView {
         .into_any_element()
     }
 
-    /// "删除客厅 PS5？": deletes the pairing saved on this computer.
+    /// "删除客厅 PS5？": deletes the pairing saved on this computer, or
+    /// through a gateway the gateway's.
     pub fn render_forget(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(h) = self.hosts.get(ix) else {
             return div().into_any_element();
+        };
+        let (what, notes) = match &self.gateway {
+            None => (
+                "删掉这台电脑上保存的配对密钥。以后要再用它，得重新配对。",
+                vec![
+                    "PS5 上不会变：「设定 → 系统 → 远程游玩 → 关联设备」里还列着这台电脑，可以在那里删掉".to_owned(),
+                    "用 probe 配对的也是同一份记录，会一起删掉".to_owned(),
+                ],
+            ),
+            Some(gw) => {
+                let mut notes = vec!["PS5 上不会变：「设定 → 系统 → 远程游玩 → 关联设备」里还列着它".to_owned()];
+                if self.local.iter().any(|r| h.mac.as_deref() == Some(r.mac.as_str())) {
+                    notes.push(format!(
+                        "这台电脑上的配对不受影响，也不会再自动同步给网关 {}；要用时点「同步到网关」",
+                        gw.name
+                    ));
+                }
+                ("删掉网关上保存的配对密钥。以后要经网关用它，得重新配对或同步。", notes)
+            }
         };
         ui::dialog(
             "forget",
@@ -673,12 +715,9 @@ impl AppView {
                 .child(ui::dialog_header(
                     ui::icon_tile(gpui_kit_assets::IconName::Trash, 40., t::err()).bg(t::err_bg()),
                     format!("删除{} 的配对？", h.name),
-                    "删掉这台电脑上保存的配对密钥。以后要再用它，得重新配对。",
+                    what,
                 ))
-                .child(ui::bullets(&[
-                    "PS5 上不会变：「设定 → 系统 → 远程游玩 → 关联设备」里还列着这台电脑，可以在那里删掉".to_owned(),
-                    "用 probe 配对的也是同一份记录，会一起删掉".to_owned(),
-                ]))
+                .child(ui::bullets(&notes))
                 .child(
                     h_flex()
                         .justify_end()

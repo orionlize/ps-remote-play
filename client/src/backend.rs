@@ -27,6 +27,9 @@ use crate::stream::{self, Device, LiveStream, Reach, Stream, StreamRequest};
 pub trait Backend: Send + Sync + 'static {
     /// The consoles paired from this computer.
     fn registered(&self) -> Result<Vec<Registered>>;
+    /// This computer's pairing with a console, keys and all: only to hand
+    /// to the gateway (`gw_import`).
+    fn pairing(&self, mac: &str) -> Result<api::Pairing>;
     /// Deletes a pairing.
     fn forget(&self, mac: &str) -> Result<()>;
     /// Remembers the console user's login passcode with its pairing, or
@@ -50,6 +53,10 @@ pub trait Backend: Send + Sync + 'static {
     fn saved_gateway(&self) -> Option<String>;
     /// Remembers the gateway, or that there is none.
     fn save_gateway(&self, addr: Option<&str>) -> Result<()>;
+    /// (gateway id, MAC): pairings deleted on a gateway from here, which
+    /// this computer's own isn't handed back to on its own.
+    fn sync_skipped(&self) -> Vec<(String, String)>;
+    fn save_sync_skipped(&self, skipped: &[(String, String)]) -> Result<()>;
     /// Asks the gateway at `addr` who it is, and how we reach it.
     fn gateway_hello(&self, addr: &str) -> Result<Gateway>;
     /// One request to the gateway at `addr`. Its refusals come back as
@@ -89,6 +96,9 @@ impl Local {
 }
 
 /// `~/.config/ps-streaming`, where `probe` keeps its pairings too.
+/// In the config directory: `Backend::sync_skipped`, a line each.
+const SYNC_SKIPPED: &str = "gateway-sync-skipped";
+
 fn config_dir() -> Result<PathBuf> {
     let hosts = store::dir()?;
     Ok(hosts.parent().map(Path::to_path_buf).unwrap_or(hosts))
@@ -143,6 +153,10 @@ impl Backend for Local {
         Ok(store::list()?.iter().map(registered_from).collect())
     }
 
+    fn pairing(&self, mac: &str) -> Result<api::Pairing> {
+        Ok(store::load(mac)?.to_wire())
+    }
+
     fn forget(&self, mac: &str) -> Result<()> {
         store::forget(mac).map(|_| ())
     }
@@ -179,6 +193,24 @@ impl Backend for Local {
                 _ => Ok(()),
             },
         }
+    }
+
+    fn sync_skipped(&self) -> Vec<(String, String)> {
+        let Ok(text) = config_dir().and_then(|d| Ok(std::fs::read_to_string(d.join(SYNC_SKIPPED))?)) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(id, mac)| (id.to_owned(), mac.trim().to_owned()))
+            .collect()
+    }
+
+    fn save_sync_skipped(&self, skipped: &[(String, String)]) -> Result<()> {
+        let dir = config_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(SYNC_SKIPPED);
+        let text: String = skipped.iter().map(|(id, mac)| format!("{id} {mac}\n")).collect();
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
 
     fn gateway_hello(&self, addr: &str) -> Result<Gateway> {
@@ -824,6 +856,31 @@ pub fn gw_register(b: &dyn Backend, gateway: &str, addr: &str, account: [u8; 8],
         }) => Err(PairError::NoAnswer),
         Ok(other) => Err(PairError::Other(refusal(other).to_string())),
         Err(e) => Err(PairError::Other(format!("{e:#}"))),
+    }
+}
+
+/// Hands this computer's pairing with `mac` to the gateway (FR-CON-09),
+/// unless the gateway has one of its own: then None, and it keeps that.
+pub fn gw_import(b: &dyn Backend, gateway: &str, mac: &str) -> Result<Option<Registered>> {
+    let pairing = b.pairing(mac).context("读不出这台电脑上的配对")?;
+    let addr = pairing.addr.clone();
+    let req = Request::Import {
+        pairing,
+        replace: false,
+    };
+    match b.gateway_call(gateway, &req, GATEWAY_TIMEOUT)? {
+        Response::Registered { mac, name } => Ok(Some(Registered {
+            mac,
+            name,
+            addr,
+            // The gateway keeps it and gives it when asked.
+            login_pin: None,
+        })),
+        Response::Error {
+            code: ErrorCode::AlreadyPaired,
+            ..
+        } => Ok(None),
+        other => Err(refusal(other)),
     }
 }
 

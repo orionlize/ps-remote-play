@@ -3,6 +3,7 @@
 //! (run on the background executor), and the sidebar shell around the pages
 //! in `pages/`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,6 +235,8 @@ pub struct Busy {
     pub tailscale: bool,
     /// Asking a gateway who it is.
     pub gateway: bool,
+    /// Handing this console's pairing (by MAC) to the gateway.
+    pub syncing: Option<String>,
 }
 
 pub struct Inputs {
@@ -277,8 +280,16 @@ pub struct AppView {
     hud_note: Option<(String, Instant)>,
     pub tailscale: Tailscale,
     pub devices: Vec<TsDevice>,
-    /// The pairings on this computer.
+    /// The pairings the hosts page shows: this computer's, or through a
+    /// gateway the gateway's.
     pub registered: Vec<Registered>,
+    /// The pairings on this computer, gateway or not.
+    pub local: Vec<Registered>,
+    /// (gateway id, MAC): this computer's pairings handed to that gateway
+    /// on their own, or tried, this run; after that 同步到网关 does it.
+    auto_synced: HashSet<(String, String)>,
+    /// ...and never on their own: deleted there from here (saved).
+    sync_skipped: Vec<(String, String)>,
     /// The last discovery's answers; None before the first finishes.
     pub found: Option<Vec<Found>>,
     pub hosts: Vec<Host>,
@@ -606,13 +617,11 @@ impl AppView {
         };
         // With a gateway saved, its consoles are the ones to show.
         let saved_gateway = backend.saved_gateway();
-        let registered = if saved_gateway.is_some() {
-            Vec::new()
-        } else {
-            backend::registered_or_log(&*backend)
-        };
+        let local = backend::registered_or_log(&*backend);
+        let registered = if saved_gateway.is_some() { Vec::new() } else { local.clone() };
         let hosts = merge_hosts(&registered, None, Vec::new());
         let device_id = backend.device_id();
+        let sync_skipped = backend.sync_skipped();
 
         let mut view = AppView {
             backend,
@@ -629,6 +638,7 @@ impl AppView {
             tailscale: Tailscale::NotRunning,
             devices: Vec::new(),
             registered,
+            local,
             found: None,
             hosts,
             settings,
@@ -655,6 +665,8 @@ impl AppView {
             export: None,
             cut_ms_error: None,
             busy: Busy::default(),
+            auto_synced: HashSet::new(),
+            sync_skipped,
             inputs,
             dialog_focus: cx.focus_handle(),
             entered_fullscreen: false,
@@ -678,9 +690,10 @@ impl AppView {
         self.hosts.iter().position(|h| h.paired)
     }
 
+    /// Unpaired consoles that answered (through a gateway, it saw them).
     pub fn pair_candidates(&self) -> Vec<usize> {
         (0..self.hosts.len())
-            .filter(|&i| !self.hosts[i].paired)
+            .filter(|&i| !self.hosts[i].paired && self.hosts[i].power != Power::Offline)
             .collect()
     }
 
@@ -726,10 +739,15 @@ impl AppView {
     fn remerge(&mut self) {
         let old = std::mem::take(&mut self.hosts);
         self.hosts = merge_hosts(&self.registered, self.found.as_deref(), old);
+        // Once the gateway's list is in: what this computer could give it.
+        if self.gateway.is_some() && self.found.is_some() {
+            offer_local(&mut self.hosts, &self.local);
+        }
     }
 
     fn reload_registered(&mut self) {
-        self.registered = backend::registered_or_log(&*self.backend);
+        self.local = backend::registered_or_log(&*self.backend);
+        self.registered = self.local.clone();
         self.remerge();
     }
 
@@ -781,6 +799,7 @@ impl AppView {
                 }
                 self.apply_gateway(consoles, now(cx));
                 self.gateway_failing = false;
+                self.auto_sync(window, cx);
                 Ok(self.found.as_ref().map_or(0, Vec::len))
             }
             Discovered::Lan(Err(e)) => Err(format!("没能在局域网里找 PS5：{e}")),
@@ -950,6 +969,12 @@ impl AppView {
         };
         let (name, mac) = (h.name.clone(), h.mac.clone());
         if let (Some(gw), Some(mac)) = (self.gateway.as_ref(), mac.clone()) {
+            // Deleted on purpose: this computer's isn't handed back on its own.
+            let key = (gw.id.clone(), mac.clone());
+            if !self.sync_skipped.contains(&key) {
+                self.sync_skipped.push(key);
+                self.save_sync_skipped();
+            }
             let (backend, gw) = (self.backend.clone(), gw.address.clone());
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx
@@ -976,6 +1001,94 @@ impl AppView {
             Some(Err(e)) => self.fail(window, cx, format!("没能删除{name} 的配对：{e:#}")),
             None => {}
         }
+        cx.notify();
+    }
+
+    /// 同步到网关: hands this computer's pairing with the console to the
+    /// gateway, which then streams it without pairing again (FR-CON-09).
+    pub fn sync_pairing(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_host(ix, false, window, cx);
+    }
+
+    /// Hands the gateway, on its own, the next of this computer's pairings
+    /// it lacks; each answer asks the list again, which hands the next.
+    fn auto_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gw) = self.gateway.as_ref() else {
+            return;
+        };
+        if self.busy.syncing.is_some() {
+            return;
+        }
+        let next = self.hosts.iter().enumerate().find_map(|(ix, h)| {
+            let mac = h.mac.as_ref().filter(|_| h.local_pairing)?;
+            let key = (gw.id.clone(), mac.clone());
+            (!self.auto_synced.contains(&key) && !self.sync_skipped.contains(&key)).then_some((ix, key))
+        });
+        let Some((ix, key)) = next else {
+            return;
+        };
+        self.auto_synced.insert(key);
+        self.sync_host(ix, true, window, cx);
+    }
+
+    fn save_sync_skipped(&self) {
+        if let Err(e) = self.backend.save_sync_skipped(&self.sync_skipped) {
+            log::warn!("saving the pairings not to sync: {e:#}");
+        }
+    }
+
+    fn sync_host(&mut self, ix: usize, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(gw), Some(h)) = (self.gateway.as_ref(), self.hosts.get(ix).filter(|h| h.local_pairing)) else {
+            return;
+        };
+        let Some(mac) = h.mac.clone() else {
+            return;
+        };
+        if self.busy.syncing.is_some() {
+            return;
+        }
+        self.busy.syncing = Some(mac.clone());
+        let (backend, address, gw_name, name) = (self.backend.clone(), gw.address.clone(), gw.name.clone(), h.name.clone());
+        let key = (gw.id.clone(), mac.clone());
+        let how = if auto { "自动" } else { "" };
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = address.clone();
+            let result = cx
+                .background_spawn(async move { backend::gw_import(&*backend, &asked, &mac) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy.syncing = None;
+                match result {
+                    Ok(Some(r)) => {
+                        // Handed back by hand: on its own again from now.
+                        if let Some(i) = this.sync_skipped.iter().position(|k| *k == key) {
+                            this.sync_skipped.remove(i);
+                            this.save_sync_skipped();
+                        }
+                        if this.gateway.as_ref().is_some_and(|g| g.address == address) {
+                            if !this.registered.iter().any(|x| x.mac == r.mac) {
+                                this.registered.push(r);
+                            }
+                            this.remerge();
+                        }
+                        this.notify(window, cx, format!("已把{name} 的配对{how}同步到网关 {gw_name}"));
+                    }
+                    // Paired through the gateway meanwhile; the list asked
+                    // again shows it.
+                    Ok(None) if auto => {}
+                    Ok(None) => this.notify(window, cx, format!("网关 {gw_name} 已经和{name} 配对过了，用它自己的配对")),
+                    Err(e) if auto => this.fail(
+                        window,
+                        cx,
+                        format!("没能把{name} 的配对自动同步到网关：{e:#}。可以在主机页点「同步到网关」再试"),
+                    ),
+                    Err(e) => this.fail(window, cx, format!("没能把{name} 的配对同步到网关：{e:#}")),
+                }
+                this.rediscover(false, window, cx);
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1982,6 +2095,7 @@ impl AppView {
                 }
                 self.gateway = Some(gw);
                 self.gateway_down = None;
+                self.local = backend::registered_or_log(&*self.backend);
                 if switched {
                     // Its consoles, not this computer's or another gateway's.
                     self.registered.clear();

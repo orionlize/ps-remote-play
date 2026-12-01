@@ -3,18 +3,23 @@
 //! Remote Play session, and streams it to one client at a time over our own
 //! protocol (`gwproto`), at home or through the tailnet.
 //!
-//! `ps-gateway run` is the daemon. The other subcommands talk to a running
-//! one over its control port, as the client app does: they are the command
-//! line fallback for pairing and the like (FR-GW-02).
+//! `ps-gateway run` is the daemon; http://<gateway>:9420/ is its read-only
+//! ops page. The other subcommands talk to a running one over its control
+//! port, as the client app does: they are the command line fallback for
+//! pairing and the like (FR-GW-02).
 
 mod config;
 mod control;
 mod directory;
+mod events;
 mod gateway;
+mod http;
 mod media;
+mod ops;
 mod profile;
 mod session;
 mod source;
+mod sysinfo;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +60,19 @@ enum Command {
         /// The 8 digits under Settings > System > Remote Play > Link Device.
         #[arg(long)]
         pin: String,
+    },
+    /// Hand this computer's pairings (the client's and probe's, under
+    /// ~/.config/ps-streaming/hosts) to the gateway, so it needn't pair
+    /// again: the same keys then work from both.
+    Import {
+        #[command(flatten)]
+        remote: Remote,
+        /// Only this console; otherwise every pairing here.
+        #[arg(long)]
+        mac: Option<String>,
+        /// Overwrite a pairing the gateway has already.
+        #[arg(long)]
+        replace: bool,
     },
     /// Wake a paired console.
     Wake {
@@ -122,7 +140,7 @@ struct Remote {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,chiaki=warn")).init();
+    events::init_logging();
     match Cli::parse().command {
         Command::Run(args) => run(args),
         Command::Consoles(remote) => {
@@ -161,6 +179,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Import { remote, mac, replace } => import(&remote, mac.as_deref(), replace),
         Command::Wake { remote, mac } => {
             if let Response::Woke { ms } = call(&remote, Request::Wake { mac }, 40)? {
                 println!("ready after {ms} ms");
@@ -183,11 +202,45 @@ fn call(remote: &Remote, req: Request, timeout_secs: u64) -> Result<Response> {
     Ok(answer)
 }
 
+fn import(remote: &Remote, mac: Option<&str>, replace: bool) -> Result<()> {
+    let saved = match mac {
+        Some(mac) => vec![consoles::store::load(mac)?],
+        None => consoles::store::list()?,
+    };
+    if saved.is_empty() {
+        bail!("no pairings in {}", consoles::store::dir()?.display());
+    }
+    let mut failed = 0;
+    for s in &saved {
+        let (name, mac) = (&s.host.server_nickname, s.host.mac_hex());
+        let req = Request::Import {
+            pairing: s.to_wire(),
+            replace,
+        };
+        match call(remote, req, 5) {
+            Ok(_) => println!("{name} ({mac}): the gateway has it now"),
+            Err(e) => {
+                failed += 1;
+                let hint = if e.to_string().contains("already paired") { " (--replace overwrites it)" } else { "" };
+                eprintln!("{name} ({mac}): {e:#}{hint}");
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} not handed over", saved.len());
+    }
+    Ok(())
+}
+
 fn run(args: RunArgs) -> Result<()> {
     let default_config = Path::new(config::DEFAULT_PATH);
-    let mut settings = match &args.config {
+    let config_path = match &args.config {
+        Some(path) => Some(path.clone()),
+        None if default_config.exists() => Some(default_config.to_owned()),
+        None => None,
+    };
+    let mut settings = match &config_path {
         Some(path) => Settings::load(path)?,
-        None if default_config.exists() => Settings::load(default_config)?,
         None => Settings::default(),
     };
     if let Some(p) = args.port {
@@ -221,6 +274,7 @@ fn run(args: RunArgs) -> Result<()> {
         log,
         directory,
         media.clone(),
+        ops::Ops::new(settings.data.clone(), config_path, settings.port),
     ));
     log::info!(
         "gateway {:?} on port {} (data in {}, sessions kept {} min{})",
@@ -230,9 +284,19 @@ fn run(args: RunArgs) -> Result<()> {
         settings.keep_minutes,
         if settings.fake_console { ", with FAKE-PS5" } else { "" }
     );
+    let paired = gateway.directory.store.list().map_or(0, |l| l.len());
+    events::info(
+        None,
+        format!(
+            "网关 {} 启动，{paired} 台已配对，数据目录 {}",
+            env!("CARGO_PKG_VERSION"),
+            settings.data.display()
+        ),
+    );
     std::thread::Builder::new()
         .name("media".into())
         .spawn(move || media.receive())?;
+    ops::start(&gateway)?;
     control::serve(tcp, gateway);
     Ok(())
 }

@@ -10,5 +10,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 chiaki.workspace = true
+gwproto.workspace = true
 libc.workspace = true
 log.workspace = true

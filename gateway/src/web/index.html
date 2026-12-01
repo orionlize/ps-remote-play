@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<title>网关运维</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="logo" id="logo"></div>
+    <div>
+      <div class="brand-name" id="gw-name">网关</div>
+      <div class="caption">网关运维 · 只读</div>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="caption wide-only" id="gw-meta"></div>
+    <div class="live" id="live" role="status"><span class="dot"></span><span id="live-text">正在连接…</span></div>
+  </div>
+</header>
+<main class="main">
+  <div class="notice" id="lost" hidden></div>
+  <section class="card summary" id="health" aria-label="整体健康度"></section>
+  <section class="card res" id="resources" aria-label="资源"></section>
+  <div class="row row1">
+    <section class="card pad" id="sessions" aria-label="会话"></section>
+    <section class="card pad list" id="consoles" aria-label="PS5"></section>
+  </div>
+  <div class="row row2">
+    <section class="card pad list" id="checks" aria-label="健康检查"></section>
+    <section class="card pad list" id="events" aria-label="最近事件"></section>
+  </div>
+  <footer class="foot">
+    <div class="caption">这一页只看不改：配对、唤醒、结束会话在客户端里做。能连到网关的设备（局域网和 Tailscale）都能打开它，页上没有配对密钥。</div>
+    <div class="caption subtle" id="foot-meta"></div>
+  </footer>
+</main>
+</body>
+</html>

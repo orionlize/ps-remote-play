@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
 use gpui_component::Root;
-use gwproto::api::{ConsoleInfo, PowerState, Request, Response, SessionInfo};
+use gwproto::api::{ConsoleInfo, ErrorCode, Pairing, PowerState, Request, Response, SessionInfo};
 
 use crate::app::{AppView, ConnectFailure, Ended, Link, Page, PairStage, Passcode, PsnStage, Screen};
 use crate::backend::Backend;
@@ -40,6 +40,8 @@ struct FakeGateway {
     consoles: Vec<ConsoleInfo>,
     /// What the app asked it, in order (Consoles left out).
     asked: Vec<Request>,
+    /// Its pairing store fails: Import is refused.
+    import_fails: bool,
 }
 
 fn home_gateway() -> FakeGateway {
@@ -59,6 +61,7 @@ fn home_gateway() -> FakeGateway {
             console(STUDY, "书房 PS5", "192.168.1.31", PowerState::Ready, false),
         ],
         asked: Vec::new(),
+        import_fails: false,
     }
 }
 
@@ -118,6 +121,7 @@ struct World {
     /// The gateway on the tailnet, if any.
     gateway: Option<Arc<Mutex<FakeGateway>>>,
     saved_gateway: Option<String>,
+    sync_skipped: Vec<(String, String)>,
     /// How the last stream was to go: through which gateway, taking over.
     asked_via: Option<Option<Via>>,
     /// What the app asked of its streams besides the above: "retry",
@@ -241,6 +245,7 @@ fn home() -> World {
         pins: Arc::default(),
         gateway: None,
         saved_gateway: None,
+        sync_skipped: Vec::new(),
         asked_via: None,
         calls: Arc::default(),
     }
@@ -257,6 +262,26 @@ impl Fake {
 impl Backend for Fake {
     fn registered(&self) -> anyhow::Result<Vec<Registered>> {
         Ok(self.world().registered.clone())
+    }
+
+    fn pairing(&self, mac: &str) -> anyhow::Result<Pairing> {
+        let w = self.world();
+        let r = w
+            .registered
+            .iter()
+            .find(|r| r.mac == mac)
+            .ok_or_else(|| anyhow::anyhow!("not paired here"))?;
+        Ok(Pairing {
+            mac: r.mac.clone(),
+            name: r.name.clone(),
+            target: 1_000_100,
+            regist_key: "11".repeat(16),
+            rp_key_type: 2,
+            rp_key: "22".repeat(16),
+            console_pin: 0,
+            addr: r.addr.clone(),
+            login_pin: r.login_pin.clone(),
+        })
     }
 
     fn forget(&self, mac: &str) -> anyhow::Result<()> {
@@ -425,6 +450,15 @@ impl Backend for Fake {
         Ok(())
     }
 
+    fn sync_skipped(&self) -> Vec<(String, String)> {
+        self.world().sync_skipped.clone()
+    }
+
+    fn save_sync_skipped(&self, skipped: &[(String, String)]) -> anyhow::Result<()> {
+        self.world().sync_skipped = skipped.to_vec();
+        Ok(())
+    }
+
     fn gateway_hello(&self, addr: &str) -> anyhow::Result<Gateway> {
         let w = self.world();
         match &w.gateway {
@@ -470,6 +504,37 @@ impl Backend for Fake {
                 Response::Registered {
                     mac: c.mac.clone(),
                     name: c.name.clone(),
+                }
+            }
+            Request::Import { .. } if g.import_fails => Response::error(ErrorCode::Internal, "disk full"),
+            Request::Import { pairing, replace } => {
+                let p = pairing.clone();
+                match g.consoles.iter_mut().find(|c| c.mac == p.mac) {
+                    Some(c) if c.paired && !replace => {
+                        Response::error(ErrorCode::AlreadyPaired, "already paired with this gateway")
+                    }
+                    Some(c) => {
+                        c.paired = true;
+                        Response::Registered {
+                            mac: p.mac,
+                            name: c.name.clone(),
+                        }
+                    }
+                    None => {
+                        g.consoles.push(ConsoleInfo {
+                            mac: p.mac.clone(),
+                            name: p.name.clone(),
+                            addr: p.addr,
+                            state: PowerState::Offline,
+                            paired: true,
+                            ps5: true,
+                            session: None,
+                        });
+                        Response::Registered {
+                            mac: p.mac,
+                            name: p.name,
+                        }
+                    }
                 }
             }
             Request::Forget { mac } => {
@@ -1317,6 +1382,185 @@ fn pairing_through_the_gateway(cx: &mut TestAppContext) {
     );
     // Not on this computer.
     assert_eq!(fake.world().registered.len(), 1);
+}
+
+/// This computer has paired with the study console too, and remembered its
+/// login passcode; the gateway hasn't paired with it.
+fn paired_here_too() -> World {
+    let mut world = home();
+    world.registered.push(Registered {
+        mac: STUDY.into(),
+        name: "书房 PS5".into(),
+        addr: Some("192.168.1.31".into()),
+        login_pin: Some("0427".into()),
+    });
+    world
+}
+
+fn host_flags(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Vec<(String, bool, bool)> {
+    view.read_with(cx, |v, _| {
+        v.hosts
+            .iter()
+            .map(|h| (h.name.clone(), h.paired, h.local_pairing))
+            .collect()
+    })
+}
+
+fn imports(fake: &Fake) -> Vec<String> {
+    gateway_asked(fake)
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Import { pairing, .. } => Some(pairing.mac),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn this_computer_s_pairing_goes_to_the_gateway_on_its_own(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, paired_here_too(), &[]);
+    // At home both are this computer's own: nothing to hand over.
+    assert!(!shows(cx, "sync-host-1"));
+    // The gateway's list comes without the study console's pairing; this
+    // computer's goes over without a click.
+    with_gateway(&fake, &view, cx);
+    let asked = gateway_asked(&fake);
+    let [Request::Import { pairing, replace: false }] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(pairing.mac, STUDY);
+    assert_eq!(pairing.rp_key, "22".repeat(16), "the keys go along");
+    assert_eq!(pairing.login_pin.as_deref(), Some("0427"));
+    assert_eq!(
+        host_flags(&view, cx),
+        [("客厅 PS5".into(), true, false), ("书房 PS5".into(), true, false)]
+    );
+    assert!(!shows(cx, "sync-host-1"));
+    assert_eq!(fake.world().registered.len(), 2, "this computer keeps its own");
+    // Later lists don't hand it again.
+    wait(cx, Duration::from_secs(12));
+    assert_eq!(imports(&fake), [STUDY]);
+}
+
+#[gpui::test]
+fn a_pairing_the_gateway_does_not_see_goes_too(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.registered.push(Registered {
+        mac: "cc0000000003".into(),
+        name: "卧室 PS5".into(),
+        addr: Some("192.168.1.40".into()),
+        login_pin: None,
+    });
+    let (fake, view, cx) = open(cx, world, &[]);
+    with_gateway(&fake, &view, cx);
+    assert_eq!(imports(&fake), ["cc0000000003"]);
+    view.read_with(cx, |v, _| {
+        let h = v.hosts.iter().find(|h| h.name == "卧室 PS5").unwrap();
+        assert_eq!(
+            (h.addr.as_str(), h.power, h.paired, h.local_pairing),
+            ("192.168.1.40", Power::Offline, true, false)
+        );
+        // Still the one to pair through the gateway: the study console.
+        let candidates: Vec<_> = v.pair_candidates().into_iter().map(|i| v.hosts[i].name.as_str()).collect();
+        assert_eq!(candidates, ["书房 PS5"]);
+    });
+}
+
+#[gpui::test]
+fn every_missing_pairing_goes_one_after_another(cx: &mut TestAppContext) {
+    let mut world = paired_here_too();
+    world.registered.push(Registered {
+        mac: "cc0000000003".into(),
+        name: "卧室 PS5".into(),
+        addr: Some("192.168.1.40".into()),
+        login_pin: None,
+    });
+    let (fake, view, cx) = open(cx, world, &[]);
+    with_gateway(&fake, &view, cx);
+    assert_eq!(imports(&fake), [STUDY, "cc0000000003"]);
+    let flags = host_flags(&view, cx);
+    assert!(flags.iter().all(|(_, paired, local)| *paired && !local), "{flags:?}");
+}
+
+#[gpui::test]
+fn a_sync_that_failed_is_left_to_the_button(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, paired_here_too(), &[]);
+    let mut gw = home_gateway();
+    gw.import_fails = true;
+    fake.world().gateway = Some(Arc::new(Mutex::new(gw)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.connect_gateway(GW.into(), true, window, cx)));
+    draw(cx);
+    assert_eq!(imports(&fake), [STUDY]);
+    assert_eq!(host_flags(&view, cx)[1], ("书房 PS5".into(), false, true));
+    assert!(shows(cx, "sync-host-1"));
+    // Not tried again on every refresh.
+    wait(cx, Duration::from_secs(12));
+    assert_eq!(imports(&fake), [STUDY]);
+    // Fixed on the gateway; the button hands it over.
+    fake.world().gateway.clone().unwrap().lock().unwrap().import_fails = false;
+    click(cx, "sync-host-1");
+    assert_eq!(imports(&fake), [STUDY, STUDY]);
+    assert_eq!(host_flags(&view, cx)[1], ("书房 PS5".into(), true, false));
+}
+
+#[gpui::test]
+fn the_gateway_s_own_pairing_is_not_overwritten(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, paired_here_too(), &[]);
+    let mut gw = home_gateway();
+    gw.import_fails = true;
+    fake.world().gateway = Some(Arc::new(Mutex::new(gw)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.connect_gateway(GW.into(), true, window, cx)));
+    draw(cx);
+    // Paired through the gateway from elsewhere since its list came.
+    {
+        let gw = fake.world().gateway.clone().unwrap();
+        let mut gw = gw.lock().unwrap();
+        gw.import_fails = false;
+        gw.console(STUDY).paired = true;
+    }
+    click(cx, "sync-host-1");
+    // Refused; the list asked again shows the gateway's.
+    let asked = gateway_asked(&fake);
+    assert!(asked.iter().all(|r| matches!(r, Request::Import { replace: false, .. })), "{asked:?}");
+    assert_eq!(
+        host_flags(&view, cx),
+        [("客厅 PS5".into(), true, false), ("书房 PS5".into(), true, false)]
+    );
+}
+
+#[gpui::test]
+fn deleting_the_gateway_s_pairing_offers_this_computer_s(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "forget-0");
+    click(cx, "forget-confirm");
+    assert!(gateway_asked(&fake).contains(&Request::Forget { mac: LIVING.into() }));
+    assert_eq!(fake.world().registered.len(), 1, "not this computer's");
+    assert_eq!(
+        host_flags(&view, cx),
+        [("客厅 PS5".into(), false, true), ("书房 PS5".into(), false, false)]
+    );
+    // Deleted on purpose: this computer's isn't handed back on its own,
+    // this run or the next.
+    wait(cx, Duration::from_secs(12));
+    assert!(imports(&fake).is_empty());
+    assert_eq!(fake.world().sync_skipped, [("gw-1".to_owned(), LIVING.to_owned())]);
+    assert!(shows(cx, "sync-host-0"));
+    click(cx, "sync-host-0");
+    assert_eq!(imports(&fake), [LIVING]);
+    assert_eq!(host_flags(&view, cx)[0], ("客厅 PS5".into(), true, false));
+    assert!(fake.world().sync_skipped.is_empty(), "handed back by hand: on its own again");
+}
+
+#[gpui::test]
+fn one_deleted_on_the_gateway_last_time_stays_off_it(cx: &mut TestAppContext) {
+    let mut world = paired_here_too();
+    world.sync_skipped = vec![("gw-1".into(), STUDY.into())];
+    let (fake, view, cx) = open(cx, world, &[]);
+    with_gateway(&fake, &view, cx);
+    assert!(imports(&fake).is_empty());
+    assert_eq!(host_flags(&view, cx)[1], ("书房 PS5".into(), false, true));
+    assert!(shows(cx, "sync-host-1"));
 }
 
 #[gpui::test]

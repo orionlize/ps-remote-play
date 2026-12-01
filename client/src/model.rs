@@ -89,6 +89,9 @@ pub struct Host {
     pub addr: String,
     pub power: Power,
     pub paired: bool,
+    /// Through a gateway that isn't paired with it: this computer is, and
+    /// can hand its pairing over (同步到网关, FR-CON-09).
+    pub local_pairing: bool,
     pub last_stream: Option<String>,
     /// The gateway still holds this console's session until then (FR-INT-05).
     pub kept_until: Option<Instant>,
@@ -470,11 +473,30 @@ fn carry(prev: Option<Host>, mac: Option<String>, name: String, addr: String, po
         addr,
         power,
         paired,
+        local_pairing: false,
         last_stream: prev.as_ref().and_then(|p| p.last_stream.clone()),
         kept_until: prev.as_ref().and_then(|p| p.kept_until),
         in_use_by: prev.as_ref().and_then(|p| p.in_use_by.clone()),
         preset: prev.as_ref().and_then(|p| p.preset),
         interp: prev.as_ref().and_then(|p| p.interp),
+    }
+}
+
+/// Through a gateway: the consoles this computer has paired with and the
+/// gateway hasn't, marked so their pairing can go to it. One the gateway
+/// doesn't see at home is added, offline, with where it was paired.
+pub fn offer_local(hosts: &mut Vec<Host>, local: &[Registered]) {
+    for r in local {
+        match hosts.iter_mut().find(|h| h.mac.as_deref() == Some(r.mac.as_str())) {
+            Some(h) => h.local_pairing = !h.paired,
+            None => {
+                let name = if r.name.is_empty() { "PS5".to_owned() } else { r.name.clone() };
+                let addr = r.addr.clone().unwrap_or_default();
+                let mut h = carry(None, Some(r.mac.clone()), name, addr, Power::Offline, false);
+                h.local_pairing = true;
+                hosts.push(h);
+            }
+        }
     }
 }
 
@@ -1047,6 +1069,35 @@ mod tests {
         let names: Vec<(&str, bool)> = hosts.iter().map(|h| (h.name.as_str(), h.paired)).collect();
         assert_eq!(names, [("书房 PS5", true), ("PS5-777", false), ("PS5-123", false)]);
         assert_eq!(hosts[2].preset, None, "a new pairing starts fresh");
+    }
+
+    #[test]
+    fn this_computer_s_pairings_the_gateway_lacks_are_offered() {
+        // The gateway has paired with aa and sees bb.
+        let gateway = [reg("aa", "客厅 PS5", "192.168.1.23")];
+        let seen = [found("bb", "书房 PS5", "192.168.1.31", true)];
+        let mut hosts = merge_hosts(&gateway, Some(&seen), Vec::new());
+        let here = [
+            reg("aa", "客厅 PS5", "192.168.1.23"),
+            reg("bb", "书房 PS5", "192.168.1.31"),
+            reg("cc", "卧室 PS5", "192.168.1.40"),
+        ];
+        offer_local(&mut hosts, &here);
+        let summary: Vec<(&str, &str, Power, bool, bool)> = hosts
+            .iter()
+            .map(|h| (h.name.as_str(), h.addr.as_str(), h.power, h.paired, h.local_pairing))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("客厅 PS5", "192.168.1.23", Power::Offline, true, false),
+                ("书房 PS5", "192.168.1.31", Power::Ready, false, true),
+                ("卧室 PS5", "192.168.1.40", Power::Offline, false, true),
+            ]
+        );
+        // Merging again starts from the gateway's list.
+        let hosts = merge_hosts(&gateway, Some(&seen), hosts);
+        assert!(hosts.iter().all(|h| !h.local_pairing));
     }
 
     #[test]

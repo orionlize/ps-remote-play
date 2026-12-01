@@ -2,7 +2,7 @@
 //! The gateway's state: the consoles it knows, their sessions, and what each
 //! control request does with them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,13 +11,15 @@ use chiaki::Log;
 use chiaki::discovery::HostState;
 use chiaki::regist::{self, RegistError, RegistRequest};
 use gwproto::api::{
-    self, ConsoleInfo, ErrorCode, InUse, PowerState, Request, Response, SessionInfo, StreamRequest,
+    self, ConsoleInfo, ErrorCode, InUse, Pairing, PowerState, Request, Response, SessionInfo, StreamRequest,
 };
 use gwproto::wire::TOKEN_LEN;
 
 use crate::directory::Directory;
+use crate::events;
 use crate::media::Media;
-use crate::session::{self, Attach, Console, Inbox, SessionHandle, Settings};
+use crate::ops::Ops;
+use crate::session::{self, Attach, Console, Inbox, Sample, SessionHandle, Settings, Status};
 
 /// The fake console's MAC, for testing without a console.
 pub const FAKE_MAC: &str = "020000000001";
@@ -36,6 +38,7 @@ pub struct Gateway {
     pub log: Arc<Log>,
     pub directory: Directory,
     pub media: Arc<Media>,
+    pub ops: Ops,
     sessions: Mutex<HashMap<String, SessionHandle>>,
 }
 
@@ -52,14 +55,35 @@ fn error(code: ErrorCode, message: impl Into<String>) -> Response {
 }
 
 impl Gateway {
-    pub fn new(config: Config, log: Arc<Log>, directory: Directory, media: Arc<Media>) -> Gateway {
+    pub fn new(config: Config, log: Arc<Log>, directory: Directory, media: Arc<Media>, ops: Ops) -> Gateway {
         Gateway {
             config,
             log,
             directory,
             media,
+            ops,
             sessions: Mutex::default(),
         }
+    }
+
+    /// The sessions still running, by console MAC, with their last few
+    /// minutes.
+    pub fn sessions_view(&self) -> Vec<(String, Status, Vec<Sample>)> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut out: Vec<(String, Status, Vec<Sample>)> = sessions
+            .iter()
+            .map(|(mac, h)| {
+                let st = h.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let hist: Vec<Sample> = {
+                    let h: &VecDeque<Sample> = &h.history.lock().unwrap_or_else(PoisonError::into_inner);
+                    h.iter().copied().collect()
+                };
+                (mac.clone(), st, hist)
+            })
+            .filter(|(_, st, _)| !st.ended)
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     pub fn handle(&self, req: Request) -> Response {
@@ -76,9 +100,13 @@ impl Gateway {
                 account_id,
                 pin,
             } => self.register(&addr, &account_id, &pin),
+            Request::Import { pairing, replace } => self.import(&pairing, replace),
             Request::Forget { mac } => match normalize(&mac) {
                 Ok(mac) => match self.directory.store.forget(&mac) {
-                    Ok(true) => Response::Ok,
+                    Ok(true) => {
+                        events::info(None, format!("删掉了 {mac} 的配对"));
+                        Response::Ok
+                    }
                     Ok(false) => error(ErrorCode::NotFound, "not paired"),
                     Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
                 },
@@ -137,11 +165,16 @@ impl Gateway {
     }
 
     fn consoles(&self) -> Response {
+        match self.console_list() {
+            Ok(consoles) => Response::Consoles { consoles },
+            Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
+        }
+    }
+
+    /// The paired consoles, then those discovery sees that aren't.
+    pub fn console_list(&self) -> anyhow::Result<Vec<ConsoleInfo>> {
         let now = Instant::now();
-        let saved = match self.directory.store.list() {
-            Ok(s) => s,
-            Err(e) => return error(ErrorCode::Internal, format!("{e:#}")),
-        };
+        let saved = self.directory.store.list()?;
         let mut out = Vec::new();
         for s in &saved {
             let mac = s.host.mac_hex();
@@ -190,7 +223,7 @@ impl Gateway {
                 session: self.session_info(FAKE_MAC, now),
             });
         }
-        Response::Consoles { consoles: out }
+        Ok(out)
     }
 
     fn wake(&self, mac: &str) -> Response {
@@ -210,11 +243,20 @@ impl Gateway {
         };
         log::info!("{mac}: waking at {addr}");
         match consoles::wake(&saved.host, &addr, &self.log, Duration::from_secs(30), |_, _| true) {
-            Ok(took) => Response::Woke {
-                ms: took.as_millis() as u64,
-            },
-            Err(e) if e.is::<consoles::NotReady>() => error(ErrorCode::NotReady, format!("{e:#}")),
-            Err(e) => error(ErrorCode::Console, format!("{e:#}")),
+            Ok(took) => {
+                events::info(Some(&mac), format!("唤醒完成，用时 {:.1} 秒", took.as_secs_f32()));
+                Response::Woke {
+                    ms: took.as_millis() as u64,
+                }
+            }
+            Err(e) if e.is::<consoles::NotReady>() => {
+                events::warn(Some(&mac), format!("唤醒后没等到它就绪：{e:#}"));
+                error(ErrorCode::NotReady, format!("{e:#}"))
+            }
+            Err(e) => {
+                events::error(Some(&mac), format!("唤醒失败：{e:#}"));
+                error(ErrorCode::Console, format!("{e:#}"))
+            }
         }
     }
 
@@ -234,15 +276,61 @@ impl Gateway {
         log::info!("registering with {addr}");
         match regist::register(&request, self.log.clone(), Duration::from_secs(10)) {
             Ok(host) => match self.directory.store.save(&host, addr) {
-                Ok(_) => Response::Registered {
-                    mac: host.mac_hex(),
-                    name: host.server_nickname.clone(),
-                },
+                Ok(_) => {
+                    events::info(Some(&host.mac_hex()), format!("配对完成，在 {addr}"));
+                    Response::Registered {
+                        mac: host.mac_hex(),
+                        name: host.server_nickname.clone(),
+                    }
+                }
                 Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
             },
-            Err(RegistError::Failed) => error(ErrorCode::Rejected, "the console turned the PIN or account ID down"),
-            Err(RegistError::TimedOut) => error(ErrorCode::NoAnswer, "the console didn't answer"),
+            Err(RegistError::Failed) => {
+                events::warn(None, format!("和 {addr} 配对被拒绝：PIN 或账号 ID 不对"));
+                error(ErrorCode::Rejected, "the console turned the PIN or account ID down")
+            }
+            Err(RegistError::TimedOut) => {
+                events::warn(None, format!("和 {addr} 配对没有回应"));
+                error(ErrorCode::NoAnswer, "the console didn't answer")
+            }
             Err(e) => error(ErrorCode::Console, e.to_string()),
+        }
+    }
+
+    /// Keeps a pairing another device made (FR-CON-09). The keys only come
+    /// in: nothing here sends them back out.
+    fn import(&self, pairing: &Pairing, replace: bool) -> Response {
+        let record = match consoles::store::from_wire(pairing) {
+            Ok(r) => r,
+            Err(e) => return error(ErrorCode::BadRequest, format!("{e:#}")),
+        };
+        if !record.host.is_ps5() {
+            return error(ErrorCode::BadRequest, "only PS5 pairings");
+        }
+        let mac = record.host.mac_hex();
+        if !replace && self.directory.store.load(&mac).is_ok() {
+            return error(ErrorCode::AlreadyPaired, "already paired with this gateway");
+        }
+        match self.directory.store.save_record(&record) {
+            Ok(_) => {
+                log::info!(
+                    "{mac}: took a pairing with {} from a client{}",
+                    record.host.server_nickname,
+                    if record.login_pin.is_some() { ", with the login passcode" } else { "" }
+                );
+                events::info(
+                    Some(&mac),
+                    format!(
+                        "收下了客户端同步来的配对{}",
+                        if record.login_pin.is_some() { "，带登录密码" } else { "" }
+                    ),
+                );
+                Response::Registered {
+                    mac,
+                    name: record.host.server_nickname,
+                }
+            }
+            Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
         }
     }
 
