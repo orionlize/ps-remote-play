@@ -591,6 +591,30 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     draw(cx);
 }
 
+/// Scrolls the page under the pointer until `selector` is in the window.
+fn scroll_to(cx: &mut VisualTestContext, selector: &'static str) {
+    for _ in 0..20 {
+        draw(cx);
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        let height = cx.update(|window, _| window.viewport_size().height);
+        let dy = if bounds.bottom() > height {
+            -400.
+        } else if bounds.top() < gpui::px(0.) {
+            400.
+        } else {
+            return;
+        };
+        let at = gpui::point(bounds.center().x, height / 2.);
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+    }
+    panic!("{selector} never scrolled into view");
+}
+
 fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
     draw(cx);
     cx.debug_bounds(selector).is_some()
@@ -2063,4 +2087,41 @@ fn connect_on_start_wakes_the_console_and_streams(cx: &mut TestAppContext) {
     assert_eq!(screen(&view, cx), Screen::Streaming);
     let w = fake.world();
     assert_eq!((w.wakes, w.streams), (1, 1));
+}
+
+#[gpui::test]
+fn the_relay_guide_opens_from_derp_and_goes_back(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    assert!(!shows(cx, "derp-guide"));
+    view.update(cx, |v, cx| {
+        v.gateway.as_mut().unwrap().path = PathKind::Derp;
+        cx.notify()
+    });
+    click(cx, "derp-guide");
+    assert_eq!(screen(&view, cx), Screen::RelayGuide);
+    assert!(shows(cx, "copy-relay-grant"));
+    // The ping is for the gateway in use.
+    click(cx, "copy-relay-tags");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(copied.contains("tag:ps-gateway"));
+    // The grant and the check are below the fold.
+    scroll_to(cx, "copy-relay-grant");
+    click(cx, "copy-relay-grant");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(copied.contains("tailscale.com/cap/relay"));
+    scroll_to(cx, "copy-relay-ping");
+    click(cx, "copy-relay-ping");
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some(format!("tailscale ping {GW}").as_str()));
+    scroll_to(cx, "relay-back");
+    click(cx, "relay-back");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+
+    // From the gateway page, back to it.
+    view.update(cx, |v, cx| v.go(Screen::Gateway, cx));
+    click(cx, "gateway-relay-guide");
+    assert_eq!(screen(&view, cx), Screen::RelayGuide);
+    click(cx, "relay-back");
+    assert_eq!(screen(&view, cx), Screen::Gateway);
 }

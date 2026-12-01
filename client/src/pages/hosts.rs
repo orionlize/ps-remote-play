@@ -82,10 +82,7 @@ impl AppView {
                 " · 丢包时画面会明显卡顿。已按保守档位推荐；部署国内 Peer Relay 能改善。",
                 Some(
                     ui::warn_button("derp-guide", "部署指南")
-                        .icon(IconName::ExternalLink)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.notify(window, cx, "部署指南还没写好，会放在仓库的 docs 目录里");
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_relay_guide(cx)))
                         .into_any_element(),
                 ),
             ));

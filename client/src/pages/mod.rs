@@ -8,6 +8,7 @@ mod diagnostics;
 mod gateway;
 mod hosts;
 mod pair;
+mod relay;
 mod report;
 mod settings;
 pub mod stream;

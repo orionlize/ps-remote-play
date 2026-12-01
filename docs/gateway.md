@@ -97,7 +97,7 @@ estimate 26.8 Mbit/s, parity 16%, pacing 40.1 Mbit/s, repairs 0 (skipped 0), dro
 - **装在宿主机上**（推荐）：按 Tailscale 官方说明装好，`sudo tailscale up`。网关监听所有网卡，不用额外配置。
 - **装在容器里**：`TS_AUTHKEY=tskey-auth-... docker compose -f deploy/docker-compose.yml --profile tailscale up -d`。容器同样用宿主机网络，并且用内核 TUN（`TS_USERSPACE=false`），网关的套接字才能收到 tailnet 的包。
 - **兼任子网路由**：网关这台机器可以同时把家里的网段发布到 tailnet，客户端在外面也能直接连 PS5（不经网关的直连模式）。宿主机上 `sudo tailscale up --advertise-routes=192.168.1.0/24`（容器里用 `TS_ROUTES`），打开 IP 转发（`net.ipv4.ip_forward=1`），再到管理后台批准这条路由。
-- **Headscale**：`tailscale up --login-server=https://<你的 headscale>`（容器里放进 `TS_EXTRA_ARGS`）。网关本身不关心控制服务器是谁。下面的 Peer Relay 要控制服务器支持对应的授权，Headscale 目前是否支持没查到确切说法，用之前先看它的发布说明。
+- **Headscale**：`tailscale up --login-server=https://<你的 headscale>`（容器里放进 `TS_EXTRA_ARGS`）。网关本身不关心控制服务器是谁。下面的 Peer Relay 要控制服务器支持 grants，Headscale 从 0.29.0 起支持。
 
 网关不做账号和授权（FR-CON-05）：能连到它的设备都能用，包括接管正在串流的 PS5。外网谁能连由 tailnet 成员和 ACL 决定；网关只接受来自私有地址、链路本地地址、Tailscale 地址（`100.64.0.0/10`，以及 `fd7a:115c:a1e0::/48` 所在的 ULA 段）和本机的连接，公网地址来的一律不理。所以在家里用 IPv6 连网关时要填它的 IPv4 局域网地址或 Tailscale 地址，运营商下发的公网 IPv6 地址连不上。
 
@@ -115,33 +115,130 @@ tailscale ping <客户端或网关的名字>
 
 ## Peer Relay（国内云服务器）
 
-Peer Relay 是 tailnet 里的一台普通设备，替打不通直连的两端转发 UDP（Tailscale 1.86 起支持）。已经自建了 DERP 的那台云服务器可以直接兼任。
+Peer Relay 是 tailnet 里的一台普通设备，替打不通直连的两端转发 UDP。Tailscale 1.86 起支持，免费版也能用。Tailscale 按“直连 → Peer Relay → DERP”的顺序选路：能直连时不经过它，只有打不通时才用它代替 DERP。
 
-1. 云服务器上装 Tailscale（1.86 以上）并登录 tailnet，给它打个标签，例如在 ACL 的 `tagOwners` 里定义 `tag:relay`，再 `sudo tailscale up --advertise-tags=tag:relay`。
-2. 开启中继，选一个 UDP 端口：
+转发的是 WireGuard 加密后的包，中继看不到串流内容，也拿不到配对密钥。它和网关是两回事：中继不用装 `ps-gateway`，网关也不用放在云上。
+
+### 什么时候需要
+
+- 运维网页的健康检查报“客户端走 DERP”，或者会话一栏的路径显示 DERP。
+- 客户端串流浮层的路径是 DERP，档位被压到 720p。
+- 在外面运行 `tailscale ping <网关>`，一直是 `via DERP(...)`，没有变成 `via <IP:端口>`。
+
+偶尔走一次 DERP 不用管，Tailscale 过几秒会自己打通直连。常用的网络（比如公司、手机热点）总是走 DERP，才值得部署。
+
+### 选云服务器
+
+- **地域和线路**：选离你家和你常在的地方都近的地域，最好是 BGP 多线（三网都直连），否则跨运营商那一段反而更慢。买之前先从家里和手机热点各 `ping` 一下厂商给的测速 IP，两边的 RTT 加起来就是中继多出来的延迟，最好在 30 ms 以内。
+- **带宽**：1080p 要 20 Mbit/s 左右的出方向带宽，720p 约 8 Mbit/s；两个人同时串流就翻倍。计费方式见下面的“流量成本估算”。
+- **配置**：只是转发 UDP，CPU 和内存都用得很少，最低配置（1 核 1 GB）就够；系统用 Tailscale 支持的 Linux 发行版就行。
+- **UDP**：部分运营商对 UDP 限速。部署好后用下面的方法验证，跑一局 1080p 看丢包，不行就换一家或换个地域。
+- 已经自建了 DERP 的那台云服务器可以直接兼任中继。
+
+### 部署
+
+下面用 `tag:relay` 标中继，用 `tag:ps-gateway` 标网关（网关没打标签时，把下面的 `tag:ps-gateway` 换成它的主机名或 Tailscale IP）。
+
+1. **定义标签**：在 tailnet 的访问策略里加上：
+
+   ```json
+   "tagOwners": {
+     "tag:relay":      ["autogroup:admin"],
+     "tag:ps-gateway": ["autogroup:admin"]
+   }
+   ```
+
+2. **装 Tailscale（1.86 以上）并登录**：
+
+   ```sh
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up --auth-key=tskey-auth-... --advertise-tags=tag:relay --hostname=relay \
+     --netfilter-mode=off --accept-dns=false
+   ```
+
+   - **别漏了最后两个参数，否则可能 SSH 不上。** Tailscale 默认往 iptables 里加规则，丢掉所有“源地址在 `100.64.0.0/10`、又不是从 `tailscale0` 进来”的包。国内云厂商自己的服务就用这段地址：阿里云网页里的远程连接（Workbench）从 `100.104.0.0/16` 连 SSH，内网 DNS 是 `100.100.2.136`、`100.100.2.138`。规则一加，这些连接和 DNS 回包就都被丢了。中继只转发 UDP，用不到这些规则，所以用 `--netfilter-mode=off` 关掉；`--accept-dns=false` 让它不去改 `/etc/resolv.conf`。
+   - 已经连不上的话：从云控制台的 VNC 登录（阿里云叫“VNC 远程连接”，不是 Workbench），`sudo tailscale down`，再带上这两个参数重新 `up`。第一次执行前最好另开一个 SSH 会话留着。
+   - 认证密钥在管理后台“Settings → Keys”生成，勾上 `tag:relay`。用密钥登录不用开浏览器，适合云服务器。打了标签的设备默认不会过期，不用定期重新登录。
+   - 国内服务器访问 `pkgs.tailscale.com` 慢时，到 `https://pkgs.tailscale.com/stable/#static` 下载静态包，传到服务器上解压，按包里的 systemd 说明装上。
+   - 控制服务器在境外，登录或同步老是失败的话，考虑 Headscale（见上一节）。
+   - 网关和客户端也要 1.86 以上：`tailscale version` 看一下。
+
+3. **开启中继**，选一个 UDP 端口：
 
    ```sh
    sudo tailscale set --relay-server-port=40000
    ```
 
-3. 云服务器的安全组和防火墙放行这个 UDP 端口（入方向）。
-4. 在 tailnet 的访问策略里加一条授权，允许你的设备经它中转：
+   设置会被 tailscaled 记住，重启后仍然生效。
+
+4. **放行端口**：云服务器控制台的安全组（防火墙）加一条入方向规则，UDP 40000，来源 `0.0.0.0/0`（IPv6 也开的话再加 `::/0`）。系统里也开着防火墙的话一并放行：
+
+   ```sh
+   sudo ufw allow 40000/udp                                                         # Ubuntu / Debian
+   sudo firewall-cmd --permanent --add-port=40000/udp && sudo firewall-cmd --reload # CentOS / Rocky / Alibaba Cloud Linux
+   ```
+
+   来源不能只填 tailnet 的地址：两端是用公网地址连中继的。
+
+5. **加授权**：在访问策略里加一条 grant。`src` 是需要经中继转发的设备，`dst` 是中继：
 
    ```json
    "grants": [
      {
-       "src": ["autogroup:member"],
+       "src": ["tag:ps-gateway", "autogroup:member"],
        "dst": ["tag:relay"],
        "app": { "tailscale.com/cap/relay": [] }
      }
    ]
    ```
 
-   `src` 也可以收窄成网关和客户端的标签。
-5. 在客户端上 `tailscale ping <网关>`，看到 `via peer-relay` 就是走上了。打通直连的时候 Tailscale 仍然优先直连。
+   - 打了标签的设备不属于 `autogroup:member`，所以网关的标签要单独写进 `src`，否则只有网关一端能被中继，另一端分配不到。
+   - 不要把 `src` 写成 `"*"`：那样 tailnet 里所有设备都会尝试经它中转，流量全算在这台云服务器头上。
+   - 这条授权只管“能不能用中继”，不用另外给中继开访问权限；客户端和网关之间本来要的访问规则（9420 端口）照旧保留。
 
-- 云服务器在 NAT 后面、自动发现不了公网地址时，用 `--relay-server-static-endpoints=<公网IP>:40000` 指定。
-- 停用：`sudo tailscale set --relay-server-port=""`。
+6. **验证**：在外面（最好用手机热点，最容易打不通直连）连上 tailnet，在客户端上：
+
+   ```sh
+   tailscale ping <网关>           # 看到 via peer-relay 就对了
+   tailscale status | grep peer-relay
+   ```
+
+   `tailscale status` 里那一行形如 `active; peer-relay 1.2.3.4:40000:vni:7, tx ... rx ...`。然后连网关串流一局，客户端浮层和运维网页的路径应该显示 Peer Relay，“自动”档位回到 1080p 10 Mbit/s。
+
+### 可选设置
+
+- **公网地址发现不了**：云服务器一般能自动发现自己的公网 IP。用了端口转发、负载均衡，或者中继在家里的 NAT 后面时，要手动告诉它：
+
+  ```sh
+  sudo tailscale set --relay-server-port=40000 --relay-server-static-endpoints="203.0.113.10:40000,[2001:db8::1]:40000"
+  ```
+
+  传空字符串清掉。
+
+- **UDP 收发缓冲区**：中继只转发，一般不用调。同时串流的人多、`netstat -su` 里的 `receive buffer errors` 一直在涨时，调大缓冲区：
+
+  ```sh
+  echo -e 'net.core.rmem_max=7340032\nnet.core.wmem_max=7340032' | sudo tee /etc/sysctl.d/99-relay.conf
+  sudo sysctl --system
+  ```
+
+- **看转发了多少**：`tailscale metrics print | grep peer_relay` 里的 `tailscaled_peer_relay_forwarded_bytes_total` 是中继转发的累计字节数（tailscaled 重启后清零）。按月看出方向总流量用 `vnstat`，再在云厂商控制台设流量或费用告警。
+
+- **Docker**：中继也可以用 `tailscale/tailscale` 镜像跑，用宿主机网络，`TS_EXTRA_ARGS=--advertise-tags=tag:relay`，启动后 `docker exec <容器> tailscale set --relay-server-port=40000`。容器的状态目录要挂卷，不然重建容器后设置会丢。
+
+- **Headscale**：0.29.0 起支持 grants 和 `tailscale.com/cap/relay`，写法和上面一样；更早的版本不支持，升级时要一个小版本一个小版本地升。
+
+- **停用**：`sudo tailscale set --relay-server-port=""`，再从访问策略里删掉那条 grant。
+
+### 排查
+
+| 现象 | 看什么 |
+|---|---|
+| `tailscale ping` 一直走 DERP | 两端和中继的 `tailscale version` 是否都 ≥ 1.86；grant 的 `src` 是否同时包含网关和客户端（网关打了标签时 `autogroup:member` 不包含它）；中继在 `tailscale status` 里是否在线 |
+| 中继在线，还是走 DERP | 安全组和系统防火墙是否放行了这个 UDP 端口、来源是否是 `0.0.0.0/0`；在家里的电脑上用 `nc -u <公网IP> 40000` 发点东西，同时在中继上 `sudo tcpdump -ni any udp port 40000` 看能不能收到 |
+| 能走 Peer Relay，但丢包多、码率上不去 | 云服务器的出方向带宽是否够（轻量服务器的“峰值带宽”常常不保证）；运营商是否限 UDP；运维网页里的 RTT 是否明显高于直连，是的话换离两端更近的地域 |
+| 时好时坏，晚上更差 | 跨运营商拥塞：换 BGP 多线的机房，或者换成和你家同一运营商的地域 |
+| 家里在局域网，却也走了中继 | 正常情况下局域网会直连。客户端在家时直接填网关的局域网 IP，不经 Tailscale |
 
 ### 流量成本估算
 

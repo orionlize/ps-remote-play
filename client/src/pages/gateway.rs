@@ -56,6 +56,10 @@ impl AppView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.notify(window, cx, "部署指南在仓库的 docs/gateway.md：systemd 或 Docker，配对，Tailscale 和 Peer Relay");
                         })),
+                ).child(
+                    ui::link("gateway-relay-guide", "在外面总走 DERP？部署 Peer Relay")
+                        .ml(px(20.))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_relay_guide(cx))),
                 ),
             );
 

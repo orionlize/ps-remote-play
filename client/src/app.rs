@@ -51,6 +51,8 @@ pub enum Screen {
     Streaming,
     /// One session's report, reached from 诊断 or when a stream ends.
     Report,
+    /// How to deploy a Peer Relay, from the DERP banner or the gateway page.
+    RelayGuide,
 }
 
 pub type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
@@ -328,6 +330,8 @@ pub struct AppView {
     /// The last session's report; none until the stream records sessions.
     pub report: Option<SessionReport>,
     pub pair: Pair,
+    /// Where the Peer Relay guide's 返回 goes.
+    pub relay_back: Screen,
     pub gateway_error: Option<SharedString>,
     /// The last diagnostics export: where it went and its size, or why not.
     pub export: Option<Result<(PathBuf, u64), SharedString>>,
@@ -613,6 +617,7 @@ impl AppView {
             Some("about") => Screen::Main(Page::About),
             Some("pair") => Screen::Pair,
             Some("report") => Screen::Report,
+            Some("relay") => Screen::RelayGuide,
             _ => Screen::Main(Page::Hosts),
         };
         // With a gateway saved, its consoles are the ones to show.
@@ -661,6 +666,7 @@ impl AppView {
             ended: None,
             report: None,
             pair: Pair::default(),
+            relay_back: Screen::Main(Page::Hosts),
             gateway_error: None,
             export: None,
             cut_ms_error: None,
@@ -2489,7 +2495,7 @@ impl Render for AppView {
             Screen::Gateway => self.render_gateway(window, cx),
             Screen::Connecting => self.render_connecting(window, cx),
             Screen::Streaming => self.render_streaming(window, cx),
-            screen @ (Screen::Main(_) | Screen::Pair | Screen::Report) => {
+            screen @ (Screen::Main(_) | Screen::Pair | Screen::Report | Screen::RelayGuide) => {
                 // Pairing is reached from the hosts page, so its item stays lit.
                 let (active, body) = match screen {
                     Screen::Main(Page::Hosts) => (Page::Hosts, self.render_hosts(window, cx)),
@@ -2501,6 +2507,7 @@ impl Render for AppView {
                     }
                     Screen::Main(Page::About) => (Page::About, self.render_about(window, cx)),
                     Screen::Report => (Page::Diagnostics, self.render_report(window, cx)),
+                    Screen::RelayGuide => (Page::Hosts, self.render_relay_guide(window, cx)),
                     _ => (Page::Hosts, self.render_pair(window, cx)),
                 };
                 h_flex()
