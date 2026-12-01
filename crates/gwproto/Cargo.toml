@@ -1,0 +1,14 @@
+[package]
+name = "gwproto"
+description = "The gateway's protocol: media datagrams with FEC and repair, bandwidth estimation, control messages, and the client's end of a stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+log.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

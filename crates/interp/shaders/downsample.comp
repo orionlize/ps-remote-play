@@ -1,0 +1,23 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// One luma pyramid level: the 2x2 box average of the level above, taken with
+// a single bilinear fetch at the centre of each 2x2 block.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Params {
+    vec2 src_size;
+    ivec2 dst_size;
+} p;
+
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, p.dst_size))) {
+        return;
+    }
+    vec2 uv = (vec2(xy) * 2.0 + 1.0) / p.src_size;
+    imageStore(dst, xy, vec4(textureLod(src, uv, 0.0).r));
+}

@@ -2,7 +2,7 @@
 
 PS5 Remote Play 串流方案，面向不稳定网络：延迟不累积、断线不掉会话、支持补帧。
 
-目前处于 M0 预研阶段，还不能用来玩。需求见 [docs/requirements.md](docs/requirements.md)，预研进展见 [docs/m0.md](docs/m0.md)。
+目前处于 M0 预研、M1 网关开发阶段，还不能用来玩。需求见 [docs/requirements.md](docs/requirements.md)，预研进展见 [docs/m0.md](docs/m0.md)，网关部署见 [docs/gateway.md](docs/gateway.md)。
 
 ## 结构
 
@@ -11,11 +11,20 @@ PS5 Remote Play 串流方案，面向不稳定网络：延迟不累积、断线�
 | `third_party/chiaki-ng` | chiaki-ng 子模块（PS5 协议库的 C 实现） |
 | `crates/chiaki-sys` | 从子模块编译 chiaki-ng 协议库，并生成 FFI 绑定 |
 | `crates/chiaki` | 安全的 Rust 封装 |
+| `crates/consoles` | 本机知道的主机：配对记录的读写、局域网发现、唤醒；probe 和客户端共用 |
+| `crates/psn` | PSN 登录：在浏览器里登录，换回注册要用的账号 ID |
+| `crates/gwproto` | 网关和客户端之间的协议：控制消息、媒体包格式、FEC、帧重组与补发、带宽估计，以及客户端一侧的连接（`link`） |
+| `gateway` | 网关程序 `ps-gateway`：配对、发现、唤醒 PS5，建会话，把码流转成自己的协议发给客户端 |
+| `deploy` | 网关的 Dockerfile、compose 文件、systemd 单元和配置文件样例 |
+| `crates/interp` | T1 补帧：Vulkan 计算着色器上的运动估计与合成，内插（倍帧）和外插（丢帧补偿） |
 | `tools/probe` | M0 用的命令行探测工具 |
+| `tools/t1bench` | T1 的画质、耗时、功耗评测 |
+| `tools/gpui-proto` | 界面原型：GPUI 窗口叠在自管的 Vulkan 视频子表面上（独立 workspace，不参与主构建） |
+| `client` | Linux 客户端：应用页面（主机、配对、设置、诊断、关于）用 GPUI + gpui-component，串流画面在自管的 Vulkan 子表面上；还没接网关，在局域网里直接配对、唤醒、串流 PS5（独立 workspace） |
 
 ## 构建
 
-需要 Rust 1.85+、C 编译器、libclang、pkg-config，以及 OpenSSL（libcrypto）和 libopus 的开发包。
+需要 Rust 1.93+（更早的版本没试过）、C 编译器、libclang、pkg-config，以及 OpenSSL（libcrypto）和 libopus 的开发包。补帧部分还要着色器编译器 `glslc`（shaderc）或 `glslangValidator`（glslang），运行时要 Vulkan 加载器和支持 Vulkan 1.2 的驱动；没有可用的 Vulkan 设备时，补帧测试打印提示后跳过。
 
 ```sh
 git submodule update --init third_party/chiaki-ng
@@ -32,9 +41,113 @@ cargo test
 cargo run -p probe -- discover
 # 直接问某个地址
 cargo run -p probe -- discover --host 192.168.1.23
+
+# 用 PSN 登录查账号 ID：打开它给的网址登录，再把页面跳到的网址粘回来
+cargo run -p probe -- psn-login
+# 注册。PIN 在 PS5 的“设定 → 系统 → 远程游玩 → 关联设备”里
+cargo run -p probe -- regist --host 192.168.1.23 --account-id <PSN 账号 ID> --pin 12345678
+# 列出已注册的主机
+cargo run -p probe -- hosts
+# 从待机唤醒，等它就绪
+cargo run -p probe -- wakeup
+# 串流 10 秒：存下 HEVC 裸流和每帧到达时间，连上后按一下 ○
+cargo run -p probe -- stream --wake --seconds 10 --out ps5.h265 --timing ps5.csv --tap circle
+ffplay ps5.h265
 ```
 
+- PSN 账号 ID 可以用 chiaki-ng 的"PSN Login"或"Public Lookup"查到（base64 格式），也可以直接给数字 user ID。
+- 注册得到的密钥存在 `~/.config/ps-streaming/hosts/<MAC>.conf`，权限 600，客户端用的也是这份。拿到这个文件的人可以用你的账号远程连你的 PS5，不要提交到仓库，也不要发给别人。
+- 只注册了一台主机时，`wakeup` 和 `stream` 不用带参数；注册了多台时，用 `--id <MAC>` 或 `--host` 指定。
+
 日志级别用 `RUST_LOG` 控制，例如 `RUST_LOG=debug`。
+
+### 网关
+
+部署、配对、Tailscale 和 Peer Relay 见 [docs/gateway.md](docs/gateway.md)。不接 PS5 也能试：网关带 `--fake-console` 时多一台 FAKE-PS5，发假帧（画面是噪声）。
+
+```sh
+cargo run --release -p ps-gateway -- run --fake-console
+# 另开一个终端：经网关串流 10 秒，报告丢包、FEC、补发、带宽和帧间隔
+cargo run --release -p probe -- gw-stream --mac 020000000001
+# 在客户端收包处模拟 5% 丢包、20ms 延迟加 0–10ms 抖动
+cargo run --release -p probe -- gw-stream --mac 020000000001 --loss 5 --delay-ms 20 --jitter-ms 10
+# 真 PS5：网关先配对（见 docs/gateway.md），再
+cargo run --release -p probe -- gw-stream --wake --seconds 20
+```
+
+- 其他选项：`--keep`（退出时保留会话，再连就接着用）、`--takeover`（接管别的设备）、`--device <名字>`（假装成另一台设备）、`--rebind-after <秒>`（中途换本地端口，模拟换网）、`--accept-downgrade`（接受降档建议）、`--out`、`--timing`、`--tap`，见 `--help`。
+
+### 补帧评测
+
+```sh
+# 倍帧：抽掉奇数帧再补回来，和原片比 PSNR / SSIM，并给出各阶段的 GPU 耗时
+ffmpeg -i clip.mp4 -frames:v 300 -f yuv4mpegpipe -pix_fmt yuv420p - \
+    | cargo run --release -p t1bench -- eval - --csv t1.csv
+# 丢帧补偿：用前两帧预测下一帧（--ahead 2 预测再下一帧）
+ffmpeg -i clip.mp4 -frames:v 300 -f yuv4mpegpipe -pix_fmt yuv420p - \
+    | cargo run --release -p t1bench -- eval - --mode extrap
+# 生成测试片段（镜头平移，叠静止 HUD），HUD 区域单独打分
+scripts/gen-t1-clips.sh clip.mp4 clips
+ffmpeg -i clips/pan_hud.mkv -f yuv4mpegpipe -pix_fmt yuv420p - \
+    | cargo run --release -p t1bench -- eval - --roi 40:40:440:130
+# 给别的插帧结果打分（例如 FFmpeg minterpolate 的输出），只比奇数帧
+cargo run --release -p t1bench -- score ref.y4m test.y4m --frames odd
+# 功耗（用电池时测）：30→60 倍帧，工作 6 秒、空闲 6 秒交替 40 次
+cargo run --release -p t1bench -- power --input clip.y4m --frames 120 \
+    --work interp --rate 30 --seconds 6 --idle 6 --cycles 40
+```
+
+- `PS_VK_DEVICE=<名字的一部分>` 选 GPU；`PS_VK_VALIDATION=1` 打开 Vulkan 验证层并统计报错（要装 `vulkan-validation-layers`）。
+- Asahi Linux 上要装 Honeykrisp（`vulkan-asahi` 包），没装时可以用 `VK_DRIVER_FILES` 指向解压出来的驱动，见 [docs/m0.md](docs/m0.md) 第 8 项。
+- 测试结果和方法见 docs/m0.md 第 8 项。
+
+### 界面原型（GPUI）
+
+`tools/gpui-proto` 用 crates.io 上的 GPUI 快照（`gpui-pre`），第一次编译要拉约 500 个 crate。
+
+```sh
+# 全屏跑 11 秒：视频加浮层、浮层动画、主机列表页三个阶段，最后打印每个阶段视频的上屏统计
+tools/gpui-proto/run.sh out
+# 视频叠在 GPUI 上面（浮层被盖住），看合成器能不能直通扫描输出
+PROTO_VIDEO_ABOVE=1 tools/gpui-proto/run.sh out-above
+```
+
+- 只支持 Wayland。屏幕关着（合盖、息屏）时合成器不出帧，统计没有意义。
+- 在 niri 上每个阶段截一张图（只在原型是当前全屏窗口时截），不碰剪贴板。
+- 结论见 docs/m0.md 附录"界面用 GPUI"。
+
+### 客户端页面（GPUI）
+
+```sh
+cd client
+cargo run                              # 主机页
+cargo run -- --page diagnostics        # 从某一页开始；--help 列出全部
+cargo run -- --connect                 # 启动后直接连第一台已配对的 PS5
+cargo test                             # 含无头界面测试：在 gpui 的测试平台上用假后端点过主要流程
+cargo test -- --ignored live_stream    # 真机：连本机配对的 PS5 收 8 秒流（会放出声音）
+```
+
+- 客户端额外需要 FFmpeg（libavcodec，要带 HEVC 解码器）、SDL3、libopus 的开发包，以及 `glslc` 或 `glslangValidator`。
+
+- 用的是这台电脑上的真实数据：主机来自本机的配对记录（和 probe 共用）加局域网发现；配对页直接向 PS5 注册，账号 ID 可以用 PSN 登录获取（在默认浏览器里登录，再把页面跳到的网址粘回配对页）；唤醒是真的；"连接网关"页列出 `tailscale status` 里的设备；诊断页的环境检查在本机现查。
+- 主机卡片上的删除按钮删掉本机保存的配对（会先确认）。PS5 的"关联设备"里还会列着这台电脑，要在 PS5 上删。
+- "连接"是局域网直连串流（还没有网关）：待机时先唤醒，再登录 PS5，等第一帧画面上屏后进入串流（默认全屏）。1080p、HEVC，帧率跟设置里的 30 / 60 走。
+  - 画面：FFmpeg 单线程软解，Vulkan 画在 GPUI 窗口上层的 Wayland 子表面上，打开串流菜单时退到下层（只支持 Wayland，X11 下能连上但不显示画面）。
+  - 声音和手柄走 SDL3：第一个手柄自动接上，支持震动。没有手柄时键盘代替：方向键是十字键，Enter 是 ×，Backspace 是 ○，Q / E 是 □ / △，WASD 和 IJKL 是左右摇杆，Z / C 是 L1 / R1，1 / 3 是 L2 / R2，O 是 OPTIONS，P 是 PS 键，T 是触摸板。
+  - 画面左上角显示帧率和延迟，每 0.5 秒更新。帧率是实际上屏的帧数；延迟是本机 ping PS5 的网络往返时间（chiaki-ng 不提供实时往返时间），PS5 不回 ping 时显示"--"。
+  - 串流中按 Esc（或 Ctrl+Alt+M）打开串流菜单，里面有分辨率、帧率、延迟、码率、解码耗时、丢帧、手柄状态和"断开"按钮；菜单里按 Q 断开、按 Esc 回到游戏。进画面后的头 10 秒，左上角会提示"按 Esc 打开菜单"。设置里的"统计浮层"选"关闭"时左上角不显示数字，选"详细"时多显示码率、解码耗时和丢帧。
+  - 补帧（T1，`crates/interp`，在单独的 Vulkan 设备上算，帧经内存进出）：
+    - "丢帧补偿"：某帧到点没到（迟到或丢了），就用前两帧预测它，最多连着预测 2 帧，之后停住等下一帧；迟到的帧随后到了就换上真帧。不加延迟。
+    - "倍帧"：每两帧之间插一帧，画面整体晚半帧。要屏幕刷新率至少是串流帧率的 2 倍，否则按"丢帧补偿"走。
+    - "自动"和"倍帧"现在效果一样。屏幕刷新率还没读，按 60 Hz 算，所以 60 帧串流只有丢帧补偿，30 帧串流才倍帧。
+    - 跟着主机卡片上的补帧设置走（没单独设时用设置页的）。串流菜单里显示实际用的模式；"统计浮层"选"详细"时，左上角和菜单显示补帧占比（上屏的帧里有多少是算出来的）。日志里有每次串流补了多少帧。
+    - Vulkan 起不来或补帧出错时自动关掉补帧，串流照常。
+  - PS5 的用户设了登录密码时，"登录 PS5"这步停下来，在连接页输入 4 位密码远程解锁（输满 4 位自动提交，PS5 等多久都不算超时）。默认勾选"在这台电脑上记住"：PS5 接受后存进本机配对记录（`login_pin`），下次自动填；PS5 说密码不对时忘掉它并重新询问。重新配对会清掉记住的密码。`probe stream` 没给 `--login-pin` 时也用它。
+  - 还没有：识别 60 帧串流里的 30 帧游戏（FR-FI-04）、按温度和电量降档、断线检测和输入看门狗、egui 浮层。
+- 客户端还没接网关（网关程序本身已有，见上面的“网关”一节）：网关卡片、会话保持、会话报告先显示空状态。断线浮层和接管对话框照设计稿做好了，现在只有测试能走到。设置不保存。
+- 查 Wi-Fi 省电模式要装 `iw`。
+- "导出诊断包"写到下载目录（`diag-*.txt`），目前只含版本、系统信息、检查结果和设置，不含 IP、设备名和主机名。
+- 字体用 Noto Sans CJK SC 和 Noto Sans Mono。
 
 ## 许可证
 

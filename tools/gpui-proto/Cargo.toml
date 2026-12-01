@@ -1,0 +1,33 @@
+[package]
+name = "gpui-proto"
+description = "M0 prototype: GPUI app pages over a Vulkan video subsurface (Wayland)"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+# Its own workspace, so the main build never pulls in GPUI's ~500 crates.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+ash = "0.38"
+env_logger = "0.11"
+libc = "0.2"
+memmap2 = "0.9"
+png = "0.18"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3.15", features = ["client_system"] }
+wayland-client = "0.31.11"
+wayland-protocols = { version = "0.32.9", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
+# Weekly crates.io snapshots of Zed's GPUI. Each may change the API, so pin
+# exactly, and to the snapshot gpui-component is built against.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

@@ -4,9 +4,14 @@
 //! Library log output goes to the [`log`](https://docs.rs/log) crate under the
 //! target `chiaki`; see [`Log`].
 
+pub mod bitstream;
+pub mod controller;
 pub mod discovery;
 mod error;
 mod logging;
+pub mod regist;
+pub mod session;
+pub mod testhooks;
 
 pub use chiaki_sys as sys;
 pub use error::{Error, Result};

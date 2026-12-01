@@ -1,0 +1,52 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Scene-change test on the finest motion field: if even the best vectors
+// leave A and B far apart, the frames show different scenes (or a flash),
+// and synth.comp shows the nearest frame instead of a blend of the two.
+// "Far apart" is either absolute or relative to the recent average (the host
+// keeps that), because the search finds passable matches between unrelated
+// pictures in grass, foliage and other busy texture.
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Field { Block field[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Out { Verdict verdict; };
+
+layout(push_constant) uniform Params {
+    uint count;       // blocks in the field
+    float mean_limit; // scene change if the mean block cost exceeds this
+    float bad_cost;   // a block costing more than this is unmatched...
+    float bad_limit;  // ...and a scene change if this fraction is unmatched
+    float spike_limit; // scene change if the mean exceeds this (from the
+                       // recent average; huge when there is none yet)
+} p;
+
+shared vec2 sums[256];
+
+void main() {
+    uint i0 = gl_LocalInvocationIndex;
+    vec2 acc = vec2(0.0);
+    for (uint i = i0; i < p.count; i += 256u) {
+        float c = field[i].cost;
+        acc += vec2(c, c > p.bad_cost ? 1.0 : 0.0);
+    }
+    sums[i0] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (i0 < s) {
+            sums[i0] += sums[i0 + s];
+        }
+        barrier();
+    }
+    if (i0 == 0u) {
+        float n = max(float(p.count), 1.0);
+        float mean = sums[0].x / n;
+        float bad = sums[0].y / n;
+        bool cut = mean > p.mean_limit || mean > p.spike_limit || bad > p.bad_limit;
+        verdict = Verdict(cut ? 1u : 0u, mean, bad, 0.0);
+    }
+}

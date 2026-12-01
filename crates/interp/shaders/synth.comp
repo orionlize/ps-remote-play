@@ -1,0 +1,216 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Motion-compensated synthesis. One invocation makes one 2x2 luma quad and
+// its chroma sample (NV12 layout).
+//
+// Each quad weighs five candidate vectors: the four nearest blocks of the
+// motion field and zero. A candidate's weight is its prior (bilinear position
+// within the field; a fixed prior for zero) times exp(-error / sigma), where
+// the error is how much A and B disagree along its trajectory on this quad.
+// Picking per quad rather than interpolating vectors keeps object edges
+// sharp.
+//
+// The zero candidate keeps overlays (HUD, text) in place over moving
+// backgrounds, but "A and B agree here without motion" is weak evidence on
+// its own: a thin moving object (text scrolling over flat sky) leaves A and B
+// showing the same background at a spot it is about to cross. So zero counts
+// fully only where the field supports it: one of the four nearest blocks is
+// static and textured (a flat block matches any vector, so its zero says
+// nothing), or, when predicting, B's own block here is static, textured and
+// well matched (one that straddles a moving object's edge may still pick
+// zero, but matches it badly, and trusting it clipped the object's leading
+// edge). There, a quad whose zero-vector error is at most `static_limit` is
+// taken as static and the zero candidate is used alone (static lock), which
+// also wins when a wrong vector matches too, as with repeating texture.
+// Elsewhere zero keeps a tenth of its prior: it still wins where it fits much
+// better, as with a small overlay over busy moving texture.
+//
+// Interpolation (t <= 1) blends A and B along the trajectory. Extrapolation
+// (t > 1) takes B moved on by (t - 1) * v, with candidates from B's field
+// carried forward (splat.comp), and B's own field where nothing landed.
+// After a scene change (cut.comp) the nearest frame is shown unchanged (A at
+// exactly t = 0.5).
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D a_y;
+layout(set = 0, binding = 1) uniform sampler2D a_uv;
+layout(set = 0, binding = 2) uniform sampler2D b_y;
+layout(set = 0, binding = 3) uniform sampler2D b_uv;
+layout(set = 0, binding = 4, std430) readonly buffer Field { Block field[]; };
+layout(set = 0, binding = 5, std430) readonly buffer In { Verdict verdict; };
+layout(set = 0, binding = 6, r8) uniform writeonly image2D out_y;
+layout(set = 0, binding = 7, rg8) uniform writeonly image2D out_uv;
+layout(set = 0, binding = 8, std430) readonly buffer Claims { uint claims[]; };
+
+layout(push_constant) uniform Params {
+    vec2 size;        // luma size
+    ivec2 grid;       // motion field blocks
+    float block;      // full-resolution pixels per field block
+    float t;
+    float sigma;      // weights fall by e per this much error (8-bit units)
+    float zero_prior; // prior weight of the zero vector (field priors sum to 1)
+    float static_limit; // static lock threshold (8-bit units)
+    float static_texture; // least block texture for a static block to count
+    int splat;          // non-zero: the field is B's, carried forward by claims
+} p;
+
+#define CANDIDATES 5
+
+float ya(vec2 q) { return textureLod(a_y, q / p.size, 0.0).r; }
+float yb(vec2 q) { return textureLod(b_y, q / p.size, 0.0).r; }
+// Chroma positions are in chroma pixels.
+vec2 uva(vec2 q) { return textureLod(a_uv, q / (0.5 * p.size), 0.0).rg; }
+vec2 uvb(vec2 q) { return textureLod(b_uv, q / (0.5 * p.size), 0.0).rg; }
+
+// The field as it stands at time t.
+Block field_at(ivec2 b) {
+    b = clamp(b, ivec2(0), p.grid - 1);
+    uint i = uint(b.y * p.grid.x + b.x);
+    if (p.splat != 0) {
+        uint claim = claims[i] & 0xffffu;
+        if (claim != 0u) {
+            i = claim - 1u;
+        }
+    }
+    return field[i];
+}
+
+// Static, and textured enough for that to mean something.
+bool is_static(Block b) {
+    return all(lessThan(abs(b.v), vec2(1.0))) && b.texture >= p.static_texture;
+}
+
+const vec2 QUAD[4] = vec2[4](vec2(0.5, 0.5), vec2(1.5, 0.5), vec2(0.5, 1.5), vec2(1.5, 1.5));
+
+ivec2 g_y0;   // top-left luma pixel of this quad
+bool g_interp;
+
+// The quad's luma along candidate v; `err` gets the mean |A - B| (8-bit units).
+vec4 quad_luma(vec2 v, out float err) {
+    vec2 oa = -p.t * v;
+    vec2 ob = (1.0 - p.t) * v;
+    float e = 0.0;
+    vec4 l;
+    for (int j = 0; j < 4; j++) {
+        vec2 q = vec2(g_y0) + QUAD[j];
+        float va = ya(q + oa);
+        float vb = yb(q + ob);
+        e += abs(va - vb);
+        l[j] = g_interp ? mix(va, vb, p.t) : vb;
+    }
+    err = e * (255.0 / 4.0);
+    return l;
+}
+
+vec2 quad_chroma(vec2 v, vec2 cq) {
+    vec2 ub = uvb(cq + 0.5 * (1.0 - p.t) * v);
+    return g_interp ? mix(uva(cq - 0.5 * p.t * v), ub, p.t) : ub;
+}
+
+void store(ivec2 c, vec4 luma, vec2 chroma) {
+    for (int j = 0; j < 4; j++) {
+        imageStore(out_y, g_y0 + ivec2(j & 1, j >> 1), vec4(luma[j]));
+    }
+    imageStore(out_uv, c, vec4(chroma, 0.0, 0.0));
+}
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c, ivec2(p.size) / 2))) {
+        return;
+    }
+    g_y0 = c * 2;
+    vec2 cq = vec2(c) + 0.5;
+    g_interp = p.t <= 1.0;
+
+    if (verdict.cut != 0u) {
+        // Halfway counts as A: the new scene then starts at B's own time,
+        // as in the source, rather than at a guessed earlier one.
+        bool from_a = g_interp && p.t <= 0.5;
+        vec4 l;
+        for (int j = 0; j < 4; j++) {
+            vec2 q = vec2(g_y0) + QUAD[j];
+            l[j] = from_a ? ya(q) : yb(q);
+        }
+        store(c, l, from_a ? uva(cq) : uvb(cq));
+        return;
+    }
+
+    vec2 f = (vec2(g_y0) + 1.0) / p.block - 0.5;
+    ivec2 b0 = ivec2(floor(f));
+    vec2 fr = f - vec2(b0);
+    Block near[4] = Block[4](field_at(b0), field_at(b0 + ivec2(1, 0)), field_at(b0 + ivec2(0, 1)),
+                             field_at(b0 + ivec2(1, 1)));
+    vec2 cand[CANDIDATES] = vec2[CANDIDATES](vec2(0.0), near[0].v, near[1].v, near[2].v, near[3].v);
+    bool zero_supported = false;
+    for (int k = 0; k < 4; k++) {
+        zero_supported = zero_supported || is_static(near[k]);
+    }
+    if (p.splat != 0) {
+        // Predicting: also if this spot is static in B itself, so overlays
+        // stay put where moving background was carried over them.
+        ivec2 own = clamp(ivec2((vec2(g_y0) + 1.0) / p.block), ivec2(0), p.grid - 1);
+        Block mine = field[own.y * p.grid.x + own.x];
+        zero_supported = zero_supported || (is_static(mine) && mine.cost <= p.static_limit);
+    }
+
+    float err[CANDIDATES];
+    vec4 luma[CANDIDATES];
+    luma[0] = quad_luma(vec2(0.0), err[0]);
+    if (zero_supported && err[0] <= p.static_limit) {
+        store(c, luma[0], quad_chroma(vec2(0.0), cq));
+        return;
+    }
+
+    // Floored so that the candidate that fits best always counts.
+    float prior[CANDIDATES] = float[CANDIDATES](
+        zero_supported ? p.zero_prior : 0.1 * p.zero_prior,
+        max((1.0 - fr.x) * (1.0 - fr.y), 0.05), max(fr.x * (1.0 - fr.y), 0.05),
+        max((1.0 - fr.x) * fr.y, 0.05), max(fr.x * fr.y, 0.05));
+
+    // Neighbouring blocks often agree; a repeated vector adds its prior to
+    // the first copy instead of being fetched again.
+    bool use[CANDIDATES] = bool[CANDIDATES](true, true, true, true, true);
+    for (int k = 1; k < CANDIDATES; k++) {
+        for (int j = 0; j < k; j++) {
+            if (use[k] && use[j] && cand[j] == cand[k]) {
+                prior[j] += prior[k];
+                use[k] = false;
+            }
+        }
+    }
+
+    float best = err[0];
+    for (int k = 1; k < CANDIDATES; k++) {
+        if (use[k]) {
+            luma[k] = quad_luma(cand[k], err[k]);
+            best = min(best, err[k]);
+        }
+    }
+
+    float w[CANDIDATES];
+    float wsum = 0.0;
+    float wmax = 0.0;
+    vec4 ysum = vec4(0.0);
+    for (int k = 0; k < CANDIDATES; k++) {
+        w[k] = use[k] ? prior[k] * exp(-(err[k] - best) / p.sigma) : 0.0;
+        wsum += w[k];
+        wmax = max(wmax, w[k]);
+        ysum += w[k] * luma[k];
+    }
+    // Chroma only from candidates that matter.
+    vec2 csum = vec2(0.0);
+    float csum_w = 0.0;
+    for (int k = 0; k < CANDIDATES; k++) {
+        if (w[k] >= 0.02 * wmax) {
+            csum += w[k] * quad_chroma(cand[k], cq);
+            csum_w += w[k];
+        }
+    }
+    store(c, ysum / wsum, csum / csum_w);
+}

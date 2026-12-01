@@ -4,7 +4,7 @@
 //! chiaki pings PS4s on port 987 and PS5s on port 9302 and parses their
 //! `HTTP/1.1 200 Ok` style replies. Only IPv4 is wrapped for now.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{self, MaybeUninit};
 use std::net::Ipv4Addr;
 use std::panic::{self, AssertUnwindSafe};
@@ -195,6 +195,26 @@ impl Drop for DiscoveryService {
             drop(Box::from_raw(self.callback.as_ptr()));
         }
     }
+}
+
+/// Sends one wakeup packet to a console in rest mode. `credential` is
+/// [`RegisteredHost::wakeup_credential`](crate::regist::RegisteredHost::wakeup_credential).
+/// UDP gives no answer: resend it and watch discovery until the console
+/// reports [`HostState::Ready`].
+pub fn wakeup(log: &Log, host: &str, credential: u64, ps5: bool) -> Result<()> {
+    crate::init()?;
+    let host = CString::new(host).map_err(|_| Error::from_code(sys::CHIAKI_ERR_PARSE_ADDR))?;
+    // SAFETY: with a null discovery chiaki opens and closes its own socket;
+    // the host string is only read during the call.
+    Error::check(unsafe {
+        sys::chiaki_discovery_wakeup(
+            log.as_ptr(),
+            ptr::null_mut(),
+            host.as_ptr(),
+            credential,
+            ps5,
+        )
+    })
 }
 
 unsafe extern "C" fn hosts_trampoline(

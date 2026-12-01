@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The gateway, and optionally Tailscale, both on the host's network.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Tailscale already on the host: that's all. Otherwise run it here too:
+#
+#   TS_AUTHKEY=tskey-auth-... docker compose -f deploy/docker-compose.yml --profile tailscale up -d --build
+#
+# See docs/gateway.md.
+
+services:
+  ps-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ps-gateway
+    # LAN discovery and wake are broadcasts; clients come in on the host's
+    # LAN and Tailscale addresses.
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ps-gateway:/var/lib/ps-gateway
+      # - ./ps-gateway.conf:/etc/ps-gateway.conf:ro
+
+  tailscale:
+    profiles: [tailscale]
+    image: tailscale/tailscale:stable
+    hostname: ps-gateway
+    network_mode: host
+    restart: unless-stopped
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      # A real tunnel interface, so the gateway's sockets reach the tailnet.
+      TS_USERSPACE: "false"
+      TS_HOSTNAME: ps-gateway
+      # As a subnet router too, for streaming straight to the console
+      # (the host needs IP forwarding on):
+      # TS_ROUTES: 192.168.1.0/24
+      # Headscale: TS_EXTRA_ARGS: --login-server=https://headscale.example.com
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+    volumes:
+      - tailscale:/var/lib/tailscale
+
+volumes:
+  ps-gateway:
+  tailscale:

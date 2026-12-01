@@ -10,7 +10,10 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 chiaki.workspace = true
+consoles.workspace = true
+gwproto.workspace = true
 clap.workspace = true
 env_logger.workspace = true
 libc.workspace = true
 log.workspace = true
+psn.workspace = true

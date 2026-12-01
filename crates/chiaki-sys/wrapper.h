@@ -28,3 +28,4 @@
 #include <chiaki/fec.h>
 #include <chiaki/opusdecoder.h>
 #include <chiaki/opusencoder.h>
+#include "csrc/testhooks.h"

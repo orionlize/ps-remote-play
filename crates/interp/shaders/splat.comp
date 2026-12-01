@@ -1,0 +1,48 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+// Extrapolation: carries the motion field of frame B forward to time t > 1.
+//
+// For prediction the search runs on B's grid (t = 1), where it matches what
+// B actually shows. Matching on the grid of the predicted frame instead lets
+// a trajectory through empty background in both A and B "explain" a spot
+// that a moving object is about to cover, and the object vanishes. Here each
+// block of B is moved by (t - 1) v and claims the blocks of the target grid
+// it overlaps; where several land, the faster one wins (what moves more is
+// usually in front). Target blocks nobody lands on (uncovered background)
+// stay empty, and synth.comp falls back to B's own field there.
+
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Field { Block field[]; };
+// Per target block: speed in the top 16 bits, source block + 1 below; 0 is
+// empty. Cleared before this pass.
+layout(set = 0, binding = 1, std430) buffer Claims { uint claims[]; };
+
+layout(push_constant) uniform Params {
+    ivec2 grid;  // blocks, the same on both grids
+    float block; // full-resolution pixels per block
+    float dt;    // t - 1
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(p.grid.x * p.grid.y)) {
+        return;
+    }
+    vec2 v = field[i].v;
+    ivec2 b = ivec2(int(i) % p.grid.x, int(i) / p.grid.x);
+    // Where the block's corner lands, in blocks; it overlaps up to four.
+    vec2 corner = vec2(b) + p.dt * v / p.block;
+    ivec2 d0 = ivec2(floor(corner));
+    uint claim = (min(uint(length(v) * 4.0), 0xffffu) << 16) | (i + 1u);
+    for (int j = 0; j < 4; j++) {
+        ivec2 d = d0 + ivec2(j & 1, j >> 1);
+        if (all(greaterThanEqual(d, ivec2(0))) && all(lessThan(d, p.grid))) {
+            atomicMax(claims[d.y * p.grid.x + d.x], claim);
+        }
+    }
+}

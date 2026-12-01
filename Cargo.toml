@@ -1,18 +1,33 @@
 [workspace]
 resolver = "3"
-members = ["crates/chiaki-sys", "crates/chiaki", "tools/probe"]
+members = [
+    "crates/chiaki-sys",
+    "crates/chiaki",
+    "crates/consoles",
+    "crates/gwproto",
+    "crates/interp",
+    "crates/psn",
+    "gateway",
+    "tools/probe",
+    "tools/t1bench",
+]
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.93"
 license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
 chiaki-sys = { path = "crates/chiaki-sys" }
 chiaki = { path = "crates/chiaki" }
+consoles = { path = "crates/consoles" }
+gwproto = { path = "crates/gwproto" }
+interp = { path = "crates/interp" }
+psn = { path = "crates/psn" }
 anyhow = "1"
+ash = "0.38"
 clap = { version = "4", features = ["derive"] }
 env_logger = { version = "0.11", default-features = false }
 libc = "0.2"

@@ -1,0 +1,23 @@
+[package]
+name = "ps-gateway"
+description = "Home gateway: holds the console's Remote Play session next to it and streams it to one client over our own protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ps-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chiaki.workspace = true
+clap.workspace = true
+consoles.workspace = true
+env_logger.workspace = true
+gwproto.workspace = true
+libc.workspace = true
+log.workspace = true
+serde_json = "1"

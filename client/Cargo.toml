@@ -1,0 +1,58 @@
+[package]
+name = "client"
+description = "Linux client: the app pages (hosts, pairing, settings, diagnostics) in GPUI"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+build = "build.rs"
+
+# Its own workspace, like tools/gpui-proto, so the main build never pulls in
+# GPUI's ~500 crates.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+# The stream's video plane: our own Vulkan swapchain on a Wayland subsurface
+# of GPUI's window (docs/m0.md, appendix "界面用 GPUI").
+ash = "0.38"
+# Text for the HUD over the picture; the version GPUI uses.
+cosmic-text = "0.19"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3.15", features = ["client_system"] }
+wayland-client = "0.31.11"
+wayland-protocols = { version = "0.32.9", features = ["client", "unstable"] }
+# The same pairings, discovery and wakeup as `probe` (registrations move to
+# the gateway in M1).
+chiaki = { path = "../crates/chiaki" }
+consoles = { path = "../crates/consoles" }
+# PSN sign-in for the account ID pairing needs.
+psn = { path = "../crates/psn" }
+# T1 frame synthesis (Vulkan compute).
+interp = { path = "../crates/interp" }
+serde_json = "1"
+env_logger = "0.11"
+libc = "0.2"
+log = "0.4"
+# Weekly crates.io snapshots of Zed's GPUI. Each may change the API, so pin
+# exactly, and to the snapshot gpui-component is built against.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui-component = "=0.11.0"
+gpui-kit-assets = "=0.11.0"
+
+[build-dependencies]
+# The C glue for FFmpeg, Opus and SDL3 (csrc/native.c).
+cc = "1"
+pkg-config = "0.3"
+
+# The headless test platform for src/tests.rs; not in normal builds.
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+gpui-component = { version = "=0.11.0", features = ["test-support"] }
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

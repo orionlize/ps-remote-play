@@ -1,0 +1,15 @@
+[package]
+name = "t1bench"
+description = "M0 benchmark for T1 frame interpolation: timing, quality and power"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+interp.workspace = true
+log.workspace = true

@@ -1,0 +1,1351 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Clicks through the pages on gpui's headless test platform, against a
+//! fake backend: a home network with one paired console in standby and one
+//! unpaired console that is on. Elements are found by their ids
+//! (`ui::button` and friends register them as debug selectors), and the
+//! executor's clock is stepped where the app waits.
+//!
+//! The gateway, kept sessions, breaks and takeovers have no source yet but
+//! the tests, which set them up directly.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_component::Root;
+
+use crate::app::{AppView, ConnectFailure, Ended, Link, Page, PairStage, Passcode, PsnStage, Screen};
+use crate::backend::Backend;
+use crate::model::*;
+use crate::stream::{self, Pad, Quality, Stream, StreamEvent, StreamInfo, StreamRequest, StreamStats};
+
+const LIVING: &str = "aa0000000001";
+/// Whose PSN sign-in the fake backend reports; "AQIDBAUGBwg=" in base64.
+const TESTER: psn::Account = psn::Account {
+    user_id: 0x0807_0605_0403_0201,
+    online_id: None,
+};
+const STUDY: &str = "bb0000000002";
+
+/// What the fake backend's world looks like; tests change it as they go.
+struct World {
+    registered: Vec<Registered>,
+    found: Vec<Found>,
+    /// The next wakeup fails this way; `None` wakes.
+    wake: Option<WakeError>,
+    wakes: usize,
+    /// The next pairing fails this way; `None` pairs.
+    pair: Option<PairError>,
+    /// The next PSN sign-in fails this way; `None` is account TESTER.
+    psn: Option<psn::Error>,
+    /// The sign-in codes asked about.
+    psn_codes: Vec<String>,
+    tailscale: bool,
+    powersave: bool,
+    /// The next stream fails to start this way; `None` starts.
+    stream_fails: Option<String>,
+    streams: usize,
+    /// What the last stream was asked for: 画质 and the jitter buffer's cap.
+    asked: Option<(Quality, Duration)>,
+    /// ...and 补帧.
+    asked_synthesis: Option<stream::Synthesis>,
+    /// What a new stream reports at once.
+    stream_answers: Vec<StreamEvent>,
+    /// The current stream's events, for the tests to add to.
+    stream_events: Arc<Mutex<Vec<StreamEvent>>>,
+    /// Every keyboard state the app sent.
+    keys: Arc<Mutex<Vec<Pad>>>,
+    /// Whether the picture is over the window.
+    on_top: Arc<Mutex<bool>>,
+    /// What the stream measures.
+    stats: Arc<Mutex<StreamStats>>,
+    /// The HUD over the picture.
+    hud: Arc<Mutex<Option<String>>>,
+    /// Login passcodes sent to the console.
+    pins: Arc<Mutex<Vec<String>>>,
+}
+
+struct FakeStream {
+    info: StreamInfo,
+    events: Arc<Mutex<Vec<StreamEvent>>>,
+    keys: Arc<Mutex<Vec<Pad>>>,
+    on_top: Arc<Mutex<bool>>,
+    stats: Arc<Mutex<StreamStats>>,
+    hud: Arc<Mutex<Option<String>>>,
+    pins: Arc<Mutex<Vec<String>>>,
+}
+
+impl Stream for FakeStream {
+    fn info(&self) -> StreamInfo {
+        self.info
+    }
+
+    fn events(&self) -> Vec<StreamEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+
+    fn set_size(&self, _: u32, _: u32, _: f32) {}
+
+    fn set_on_top(&self, on_top: bool) {
+        *self.on_top.lock().unwrap() = on_top;
+    }
+
+    fn set_keys(&self, keys: Pad) {
+        self.keys.lock().unwrap().push(keys);
+    }
+
+    fn stats(&self) -> StreamStats {
+        *self.stats.lock().unwrap()
+    }
+
+    fn set_hud(&self, text: Option<String>) {
+        *self.hud.lock().unwrap() = text;
+    }
+
+    fn set_login_pin(&self, pin: &str) {
+        self.pins.lock().unwrap().push(pin.to_owned());
+    }
+}
+
+fn home() -> World {
+    World {
+        registered: vec![Registered {
+            mac: LIVING.into(),
+            name: "客厅 PS5".into(),
+            addr: Some("192.168.1.23".into()),
+            login_pin: None,
+        }],
+        found: vec![
+            Found {
+                mac: Some(LIVING.into()),
+                name: "客厅 PS5".into(),
+                addr: "192.168.1.23".into(),
+                ready: false,
+            },
+            Found {
+                mac: Some(STUDY.into()),
+                name: "书房 PS5".into(),
+                addr: "192.168.1.31".into(),
+                ready: true,
+            },
+        ],
+        wake: None,
+        wakes: 0,
+        pair: None,
+        psn: None,
+        psn_codes: Vec::new(),
+        tailscale: true,
+        powersave: false,
+        stream_fails: None,
+        streams: 0,
+        asked: None,
+        asked_synthesis: None,
+        stream_answers: vec![StreamEvent::Connected, StreamEvent::FirstFrame],
+        stream_events: Arc::default(),
+        keys: Arc::default(),
+        on_top: Arc::default(),
+        stats: Arc::default(),
+        hud: Arc::default(),
+        pins: Arc::default(),
+    }
+}
+
+struct Fake(Mutex<World>);
+
+impl Fake {
+    fn world(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl Backend for Fake {
+    fn registered(&self) -> anyhow::Result<Vec<Registered>> {
+        Ok(self.world().registered.clone())
+    }
+
+    fn forget(&self, mac: &str) -> anyhow::Result<()> {
+        self.world().registered.retain(|r| r.mac != mac);
+        Ok(())
+    }
+
+    fn remember_login_pin(&self, mac: &str, pin: Option<&str>) -> anyhow::Result<()> {
+        let mut w = self.world();
+        let r = w.registered.iter_mut().find(|r| r.mac == mac).expect("paired");
+        r.login_pin = pin.map(str::to_owned);
+        Ok(())
+    }
+
+    fn discover(&self, _: &[Registered]) -> anyhow::Result<Vec<Found>> {
+        Ok(self.world().found.clone())
+    }
+
+    fn register(&self, addr: &str, _: [u8; 8], _: u32) -> Result<Registered, PairError> {
+        let mut w = self.world();
+        if let Some(e) = w.pair.take() {
+            return Err(e);
+        }
+        let known = w.found.iter().find(|f| f.addr == addr);
+        let r = Registered {
+            mac: known
+                .and_then(|f| f.mac.clone())
+                .unwrap_or_else(|| "cafe00000001".into()),
+            name: known.map_or_else(|| "PS5-777".into(), |f| f.name.clone()),
+            addr: Some(addr.into()),
+            login_pin: None,
+        };
+        w.registered.push(r.clone());
+        Ok(r)
+    }
+
+    fn psn_account(&self, code: &str) -> Result<psn::Account, psn::Error> {
+        let mut w = self.world();
+        w.psn_codes.push(code.to_owned());
+        match w.psn.take() {
+            Some(e) => Err(e),
+            None => Ok(TESTER),
+        }
+    }
+
+    fn wake(&self, mac: &str, _: &str, _: &AtomicBool) -> Result<(), WakeError> {
+        let mut w = self.world();
+        w.wakes += 1;
+        if let Some(e) = w.wake.take() {
+            return Err(e);
+        }
+        for f in w.found.iter_mut().filter(|f| f.mac.as_deref() == Some(mac)) {
+            f.ready = true;
+        }
+        Ok(())
+    }
+
+    fn tailscale(&self) -> TailscaleStatus {
+        let w = self.world();
+        let device = |name: &str, ip: &str, kind, status| TsDevice {
+            name: name.into(),
+            magic_dns: format!("{name}.tail1234.ts.net"),
+            ip: ip.into(),
+            kind,
+            status,
+        };
+        if !w.tailscale {
+            return TailscaleStatus {
+                tailscale: Tailscale::NotRunning,
+                devices: Vec::new(),
+            };
+        }
+        TailscaleStatus {
+            tailscale: Tailscale::Running {
+                device: "laptop".into(),
+            },
+            devices: vec![
+                device("nas", "100.88.12.40", DeviceKind::Server, DeviceStatus::Online),
+                device("phone", "100.70.3.9", DeviceKind::Phone, DeviceStatus::Offline),
+            ],
+        }
+    }
+
+    fn environment(&self) -> Environment {
+        let w = self.world();
+        let mut checks = vec![
+            Check::ok("局域网", "在 wlan0 192.168.1.5 上找 PS5", "1 个网卡"),
+            Check::ok("Tailscale", "已连接 · 本机设备名 laptop", "已连接"),
+            Check::ok("手柄", "DualSense · USB", "DualSense · USB"),
+        ];
+        checks.push(if w.powersave {
+            Check::warn("Wi-Fi 省电", "已开启（wlan0）", "已开启")
+        } else {
+            Check::ok("Wi-Fi 省电", "已关闭（wlan0）", "已关闭")
+        });
+        Environment {
+            checks,
+            powersave: w.powersave.then(|| Powersave {
+                iface: "wlan0".into(),
+                connection: Some("家里的 Wi-Fi".into()),
+            }),
+            controller: Some("DualSense · USB".into()),
+        }
+    }
+
+    fn start_stream(&self, req: StreamRequest) -> anyhow::Result<Box<dyn Stream>> {
+        let mut w = self.world();
+        assert!(req.surface.is_none(), "the test window has no Wayland surface");
+        w.streams += 1;
+        w.asked = Some((req.quality, req.jitter_cap));
+        w.asked_synthesis = Some(req.synthesis);
+        if let Some(e) = w.stream_fails.take() {
+            anyhow::bail!(e);
+        }
+        let events = Arc::new(Mutex::new(w.stream_answers.clone()));
+        w.stream_events = events.clone();
+        let profile = stream::profile::pick(stream::Path::Lan, req.quality);
+        Ok(Box::new(FakeStream {
+            info: StreamInfo {
+                path: stream::Path::Lan,
+                profile,
+                mtu: None,
+                synthesis: req.synthesis.on_screen(req.display_hz, profile.max_fps),
+            },
+            events,
+            keys: w.keys.clone(),
+            on_top: w.on_top.clone(),
+            stats: w.stats.clone(),
+            hud: w.hud.clone(),
+            pins: w.pins.clone(),
+        }))
+    }
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    world: World,
+    flags: &[&str],
+) -> (Arc<Fake>, Entity<AppView>, &'a mut VisualTestContext) {
+    let args = Args::parse(flags.iter().map(|f| f.to_string())).unwrap();
+    let fake = Arc::new(Fake(Mutex::new(world)));
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::apply(cx);
+    });
+    let mut view = None;
+    let backend: Arc<dyn Backend> = fake.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let app = cx.new(|cx| AppView::new(backend, args, window, cx));
+        view = Some(app.clone());
+        Root::new(app, window, cx)
+    });
+    draw(cx);
+    (fake, view.unwrap(), cx)
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    draw(cx);
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("nothing on screen is called {selector}"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    draw(cx);
+}
+
+fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+    draw(cx);
+    cx.debug_bounds(selector).is_some()
+}
+
+/// Steps the clock in the ticker's 100 ms beats, so every tick runs.
+fn wait(cx: &mut VisualTestContext, total: Duration) {
+    let beat = Duration::from_millis(100);
+    let mut left = total;
+    while !left.is_zero() {
+        cx.executor().advance_clock(beat);
+        cx.run_until_parked();
+        left = left.saturating_sub(beat);
+    }
+    draw(cx);
+}
+
+fn screen(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Screen {
+    view.read_with(cx, |v, _| v.screen)
+}
+
+fn link(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Link {
+    view.read_with(cx, |v, _| v.session.as_ref().unwrap().link)
+}
+
+/// Wakes the living-room console and lands on the stream stand-in.
+fn stream(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    click(cx, "wake-connect-0");
+    assert_eq!(screen(view, cx), Screen::Streaming);
+}
+
+fn lose_link(view: &Entity<AppView>, cx: &mut VisualTestContext, heals: Option<Duration>) {
+    view.update(cx, |v, cx| v.link_lost(heals, cx));
+    draw(cx);
+}
+
+/// The gateway the app will have in M1.
+fn with_gateway(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    view.update(cx, |v, _| {
+        v.gateway = Some(Gateway {
+            name: "home-gw".into(),
+            address: "home-gw.tail1234.ts.net".into(),
+            version: "0.1.0".into(),
+            path: PathKind::Direct,
+            uplink_mbps: 22,
+        })
+    });
+    draw(cx);
+}
+
+fn with_report(view: &Entity<AppView>, cx: &mut VisualTestContext) {
+    view.update(cx, |v, _| {
+        v.report = Some(SessionReport::demo("经 home-gw 直连".into()))
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn the_sidebar_switches_pages(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    for (item, page) in [
+        ("nav-settings", Page::Settings),
+        ("nav-diagnostics", Page::Diagnostics),
+        ("nav-about", Page::About),
+        ("nav-hosts", Page::Hosts),
+    ] {
+        click(cx, item);
+        assert_eq!(screen(&view, cx), Screen::Main(page));
+    }
+}
+
+#[gpui::test]
+fn hosts_are_the_pairings_and_what_discovery_finds(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.registered.push(Registered {
+        mac: "cc0000000003".into(),
+        name: "卧室 PS5".into(),
+        addr: Some("192.168.1.44".into()),
+        login_pin: None,
+    });
+    let (fake, view, cx) = open(cx, world, &[]);
+    view.read_with(cx, |v, _| {
+        let hosts: Vec<(&str, Power, bool)> =
+            v.hosts.iter().map(|h| (h.name.as_str(), h.power, h.paired)).collect();
+        assert_eq!(
+            hosts,
+            [
+                ("客厅 PS5", Power::Standby, true),
+                ("卧室 PS5", Power::Offline, true),
+                ("书房 PS5", Power::Ready, false),
+            ]
+        );
+        assert!(v.gateway.is_none());
+    });
+    assert!(shows(cx, "gateway-empty"));
+    assert!(shows(cx, "pair-host-2"));
+
+    // The bedroom console comes on; rediscovering picks it up.
+    fake.world().found.push(Found {
+        mac: Some("cc0000000003".into()),
+        name: "卧室 PS5".into(),
+        addr: "192.168.1.44".into(),
+        ready: true,
+    });
+    click(cx, "rediscover");
+    view.read_with(cx, |v, _| assert_eq!(v.hosts[1].power, Power::Ready));
+}
+
+#[gpui::test]
+fn waking_then_streaming_without_a_gateway_keeps_nothing(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    assert_eq!(fake.world().wakes, 1);
+    view.read_with(cx, |v, _| assert_eq!(v.hosts[0].power, Power::Ready));
+
+    click(cx, "disconnect");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| {
+        assert!(v.hosts[0].kept_until.is_none(), "no gateway to hold it");
+        assert!(v.session.is_none());
+    });
+    // It's on now, so connecting goes straight in.
+    click(cx, "connect-0");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    assert_eq!(fake.world().wakes, 1);
+}
+
+#[gpui::test]
+fn a_console_that_never_wakes_can_be_retried(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.wake = Some(WakeError::NotReady);
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "wake-connect-0");
+    assert_eq!(screen(&view, cx), Screen::Connecting);
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert!(matches!(c.failed, Some(ConnectFailure::NotReady)));
+    });
+    click(cx, "retry");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    assert_eq!(fake.world().wakes, 2);
+}
+
+#[gpui::test]
+fn a_failed_wake_says_why_and_goes_back(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.wake = Some(WakeError::Other("no registration for aa0000000001".into()));
+    let (_, view, cx) = open(cx, world, &[]);
+    click(cx, "wake-connect-0");
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert!(matches!(&c.failed, Some(ConnectFailure::Other(e)) if e.contains("no registration")));
+    });
+    click(cx, "back");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| assert!(v.connect.is_none()));
+}
+
+#[gpui::test]
+fn waking_only_leaves_the_console_ready(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    click(cx, "wake-0");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.hosts[0].power, Power::Ready);
+        assert!(v.busy.waking.is_none());
+    });
+    assert_eq!(fake.world().wakes, 1);
+}
+
+#[gpui::test]
+fn deleting_a_pairing_asks_first(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    click(cx, "forget-0");
+    view.read_with(cx, |v, _| assert_eq!(v.forgetting, Some(0)));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.forgetting, None));
+
+    click(cx, "forget-0");
+    click(cx, "forget-cancel");
+    assert_eq!(fake.world().registered.len(), 1);
+
+    click(cx, "forget-0");
+    click(cx, "forget-confirm");
+    assert!(fake.world().registered.is_empty());
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.forgetting, None);
+        // Still on the network, now as a console to pair.
+        assert_eq!(v.hosts.len(), 2);
+        assert!(v.hosts.iter().all(|h| !h.paired));
+    });
+    assert!(shows(cx, "pair-first"));
+}
+
+#[gpui::test]
+fn taking_over_asks_first(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    view.update(cx, |v, _| {
+        v.hosts[0].in_use_by = Some(Controller {
+            device: "study-pc".into(),
+            minutes: 42,
+        })
+    });
+    click(cx, "takeover-0");
+    view.read_with(cx, |v, _| assert_eq!(v.takeover, Some(0)));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.takeover, None));
+
+    click(cx, "takeover-0");
+    click(cx, "takeover-cancel");
+    view.read_with(cx, |v, _| assert_eq!(v.takeover, None));
+
+    click(cx, "takeover-0");
+    click(cx, "takeover-confirm");
+    // The gateway ends the other stream first; meanwhile there's no way out.
+    view.read_with(cx, |v, _| assert!(v.busy.taking.is_some()));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.takeover, Some(0)));
+    wait(cx, Duration::from_secs(1));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.takeover, None);
+        assert!(v.hosts[0].in_use_by.is_none());
+    });
+}
+
+#[gpui::test]
+fn a_short_break_only_freezes_the_picture(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    lose_link(&view, cx, Some(Duration::from_secs(2)));
+    wait(cx, Duration::from_millis(1500));
+    assert!(matches!(link(&view, cx), Link::Lost { .. }));
+    assert!(!shows(cx, "lost-retry"), "no panel under 3 s");
+    wait(cx, Duration::from_secs(1));
+    assert!(matches!(link(&view, cx), Link::Recovered { .. }));
+    wait(cx, Duration::from_secs(4));
+    assert_eq!(link(&view, cx), Link::Playing);
+    view.read_with(cx, |v, _| assert_eq!(v.session.as_ref().unwrap().cuts, 1));
+}
+
+#[gpui::test]
+fn a_long_break_resumes_with_the_session_token(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    lose_link(&view, cx, None);
+    wait(cx, Duration::from_secs(4));
+    // The panel is up from three seconds on.
+    click(cx, "lost-retry");
+    assert!(matches!(link(&view, cx), Link::Resuming { .. }));
+    wait(cx, Duration::from_millis(1500));
+    assert!(matches!(link(&view, cx), Link::Recovered { .. }));
+}
+
+#[gpui::test]
+fn disconnecting_during_a_break_keeps_the_session_from_the_break(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    with_gateway(&view, cx);
+    stream(&view, cx);
+    lose_link(&view, cx, None);
+    wait(cx, Duration::from_secs(12));
+    click(cx, "lost-disconnect");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, app| {
+        let left = v.hosts[0].kept_until.unwrap() - crate::app::now(app);
+        // Ten minutes from the break 12 s ago.
+        assert!(left <= Duration::from_secs(10 * 60 - 12), "{left:?}");
+        assert!(v.session.is_none());
+    });
+    // Resuming skips waking: the gateway still holds the session.
+    click(cx, "resume-0");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+}
+
+#[gpui::test]
+fn the_gateway_gives_up_after_the_keep_time(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    with_gateway(&view, cx);
+    stream(&view, cx);
+    lose_link(&view, cx, None);
+    wait(cx, Duration::from_secs(10 * 60));
+    assert!(matches!(link(&view, cx), Link::Expired { .. }));
+
+    click(cx, "expired-reconnect");
+    click(cx, "expired-cancel");
+    assert!(matches!(link(&view, cx), Link::Expired { reconnecting: None, .. }));
+    click(cx, "expired-reconnect");
+    wait(cx, Duration::from_secs(3));
+    assert_eq!(link(&view, cx), Link::Playing);
+    view.read_with(cx, |v, _| assert_eq!(v.session.as_ref().unwrap().cuts, 0));
+}
+
+#[gpui::test]
+fn an_expired_session_leads_to_its_report(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    with_gateway(&view, cx);
+    with_report(&view, cx);
+    stream(&view, cx);
+    lose_link(&view, cx, None);
+    wait(cx, Duration::from_secs(10 * 60));
+    click(cx, "expired-report");
+    assert_eq!(screen(&view, cx), Screen::Report);
+    view.read_with(cx, |v, _| assert!(v.session.is_none()));
+    click(cx, "report-back");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Diagnostics));
+    click(cx, "open-report");
+    assert_eq!(screen(&view, cx), Screen::Report);
+}
+
+#[gpui::test]
+fn being_taken_over_ends_the_stream_and_offers_it_back(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.taken_over("study-pc", window, cx)));
+    draw(cx);
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.ended.as_ref().unwrap().by, "study-pc");
+        assert_eq!(v.hosts[0].in_use_by.as_ref().unwrap().device, "study-pc");
+    });
+    click(cx, "ended-takeback");
+    view.read_with(cx, |v, _| {
+        assert!(v.ended.is_none());
+        assert_eq!(v.takeover, Some(0));
+    });
+}
+
+#[gpui::test]
+fn the_taken_over_dialog_links_to_the_report(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    with_report(&view, cx);
+    view.update(cx, |v, _| {
+        v.ended = Some(Ended {
+            host: 0,
+            by: "study-pc".into(),
+            at: "20:41".into(),
+            minutes: 42,
+        })
+    });
+    click(cx, "ended-report");
+    assert_eq!(screen(&view, cx), Screen::Report);
+    view.read_with(cx, |v, _| assert!(v.ended.is_none()));
+    click(cx, "report-network");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Diagnostics));
+}
+
+#[gpui::test]
+fn without_sessions_the_report_is_empty(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &["--page", "report"]);
+    assert!(shows(cx, "report-empty"));
+    click(cx, "report-back");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Diagnostics));
+    assert!(shows(cx, "last-session-empty"));
+    assert!(!shows(cx, "open-report"));
+}
+
+#[gpui::test]
+fn the_host_card_keeps_its_own_preset(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    click(cx, "host-preset-0");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.hosts[0].preset, Some(Preset::Latency));
+        assert_eq!(v.settings.preset, Preset::Balanced);
+    });
+}
+
+fn fill_pairing(view: &Entity<AppView>, cx: &mut VisualTestContext, account: &str, pin: &str) {
+    let (account, pin) = (account.to_owned(), pin.to_owned());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs
+                .account
+                .update(cx, |s, cx| s.set_value(account.as_str(), window, cx));
+            v.inputs
+                .pin
+                .update(cx, |s, cx| s.set_value(pin.as_str(), window, cx));
+        })
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn pairing_checks_the_input_then_pairs(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    click(cx, "pair-new");
+    assert_eq!(screen(&view, cx), Screen::Pair);
+
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| {
+        assert!(v.pair.error.is_some());
+        assert!(matches!(v.pair.stage, PairStage::Editing));
+    });
+
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "1234567");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| assert!(v.pair.error.is_some(), "7 digits"));
+
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.pair.stage, PairStage::Done(name) if name.as_ref() == "书房 PS5"));
+        assert!(v.hosts.iter().all(|h| h.paired));
+        assert_eq!(v.hosts[1].power, Power::Ready);
+    });
+    assert_eq!(fake.world().registered.len(), 2);
+    click(cx, "pair-done");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+}
+
+#[gpui::test]
+fn a_rejected_pairing_can_be_retried(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.pair = Some(PairError::Rejected);
+    let (_, view, cx) = open(cx, world, &["--page", "pair"]);
+    fill_pairing(&view, cx, "1234567890", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, app| {
+        assert!(matches!(v.pair.stage, PairStage::Failed(PairError::Rejected)));
+        assert!(!v.hosts[1].paired);
+        // The console shows new digits on the next try.
+        assert!(v.inputs.pin.read(app).value().is_empty());
+    });
+    fill_pairing(&view, cx, "1234567890", "87654321");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| assert!(v.hosts[1].paired));
+}
+
+#[gpui::test]
+fn pairing_by_address(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &["--page", "pair"]);
+    // 书房 PS5 is the only one found; the next row is by address.
+    click(cx, "pair-choice-1");
+    fill_pairing(&view, cx, "1234567890", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| assert!(v.pair.error.as_ref().unwrap().contains("IPv4")));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs
+                .pair_addr
+                .update(cx, |s, cx| s.set_value("192.168.1.40", window, cx))
+        })
+    });
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| {
+        let h = v.hosts.iter().find(|h| h.name == "PS5-777").unwrap();
+        assert!(h.paired);
+        assert_eq!(h.addr, "192.168.1.40");
+        assert_eq!(h.power, Power::Ready);
+    });
+}
+
+#[gpui::test]
+fn the_bundle_leaves_out_names_and_addresses(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    let dir = std::env::temp_dir().join(format!("client-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, bytes) = view.read_with(cx, |v, _| v.write_bundle(&dir)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(bytes, text.len() as u64);
+    for private in [
+        "客厅",
+        "192.168.1",
+        LIVING,
+        "wlan0",
+        "laptop",
+        "nas",
+        "100.88.12.40",
+    ] {
+        assert!(!text.contains(private), "{private} is in the bundle:\n{text}");
+    }
+    assert!(text.contains("已配对的主机：1 台"));
+    assert!(text.contains("== 设置"));
+}
+
+fn fill_gateway(view: &Entity<AppView>, cx: &mut VisualTestContext, addr: &str) {
+    let addr = addr.to_owned();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs
+                .gateway_addr
+                .update(cx, |s, cx| s.set_value(addr.as_str(), window, cx));
+        })
+    });
+    draw(cx);
+}
+
+fn gateway_error(view: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |v, _| v.gateway_error.as_ref().unwrap().to_string())
+}
+
+#[gpui::test]
+fn the_gateway_page_lists_the_tailnet_but_has_no_gateway_to_join(cx: &mut TestAppContext) {
+    let (_, view, cx) = open(cx, home(), &[]);
+    click(cx, "open-gateway");
+    assert_eq!(screen(&view, cx), Screen::Gateway);
+    view.read_with(cx, |v, _| assert_eq!(v.devices.len(), 2));
+
+    click(cx, "gateway-manual");
+    assert!(gateway_error(&view, cx).contains("先填"));
+    fill_gateway(&view, cx, "phone.tail1234.ts.net");
+    click(cx, "gateway-manual");
+    assert!(gateway_error(&view, cx).contains("phone 现在离线"));
+    fill_gateway(&view, cx, "nas");
+    click(cx, "gateway-manual");
+    assert!(gateway_error(&view, cx).contains("M1"));
+    view.read_with(cx, |v, _| assert!(v.gateway.is_none()));
+
+    click(cx, "gateway-back");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+}
+
+#[gpui::test]
+fn without_tailscale_the_gateway_page_says_how_to_start_it(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.tailscale = false;
+    let (fake, view, cx) = open(cx, world, &["--page", "gateway"]);
+    assert!(shows(cx, "copy-ts-up"));
+    fill_gateway(&view, cx, "home-gw");
+    click(cx, "gateway-manual");
+    assert!(gateway_error(&view, cx).contains("Tailscale 没在运行"));
+    // At home the LAN address needs no Tailscale.
+    fill_gateway(&view, cx, "192.168.1.2");
+    click(cx, "gateway-manual");
+    assert!(gateway_error(&view, cx).contains("M1"));
+
+    fake.world().tailscale = true;
+    click(cx, "ts-recheck");
+    view.read_with(cx, |v, _| assert!(matches!(v.tailscale, Tailscale::Running { .. })));
+    assert!(!shows(cx, "copy-ts-up"));
+}
+
+#[gpui::test]
+fn wifi_power_saving_is_flagged_with_its_fix(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.powersave = true;
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "wifi-fix");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Diagnostics));
+    assert!(shows(cx, "copy-wifi-fix"));
+
+    fake.world().powersave = false;
+    click(cx, "recheck");
+    assert!(!shows(cx, "copy-wifi-fix"));
+    click(cx, "nav-hosts");
+    assert!(!shows(cx, "wifi-fix"));
+}
+
+fn psn_stage(view: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
+    view.read_with(cx, |v, _| match &v.pair.psn.stage {
+        PsnStage::Closed => "closed".into(),
+        PsnStage::Waiting => "waiting".into(),
+        PsnStage::Busy => "busy".into(),
+        PsnStage::Failed(e) => format!("failed: {e:?}"),
+    })
+}
+
+fn input_value(
+    view: &Entity<AppView>,
+    cx: &mut VisualTestContext,
+    pick: fn(&crate::app::Inputs) -> &Entity<gpui_component::input::InputState>,
+) -> String {
+    view.read_with(cx, |v, cx| pick(&v.inputs).read(cx).value().to_string())
+}
+
+fn redirect(code: &str) -> String {
+    format!("{}?code={code}&cid=1", psn::REDIRECT)
+}
+
+#[gpui::test]
+fn psn_sign_in_fills_the_account_id(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &["--page", "pair"]);
+    assert_eq!(psn_stage(&view, cx), "closed");
+    click(cx, "psn-login");
+    assert_eq!(cx.opened_url(), Some(psn::login_url()), "the browser got Sony's page");
+    assert_eq!(psn_stage(&view, cx), "waiting");
+
+    // The address box has focus; a paste into it is taken straight away.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(redirect("v3.abc")));
+    cx.simulate_keystrokes("ctrl-v");
+    draw(cx);
+    assert_eq!(fake.world().psn_codes, ["v3.abc"]);
+    assert_eq!(psn_stage(&view, cx), "closed");
+    assert_eq!(input_value(&view, cx, |i| &i.account), "AQIDBAUGBwg=");
+    view.read_with(cx, |v, _| {
+        let note = v.pair.psn.filled.as_ref().map(|(note, _)| note.as_ref());
+        assert_eq!(note, Some("已填入 PSN 账号 ID"));
+    });
+
+    // Editing the ID by hand drops the "filled from PSN" note.
+    view.update_in(cx, |v, window, cx| {
+        v.inputs.account.update(cx, |s, cx| s.focus(window, cx))
+    });
+    cx.simulate_input("x");
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.pair.psn.filled, None));
+
+    // The ID it filled in pairs.
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| assert!(matches!(v.pair.stage, PairStage::Done(_))));
+}
+
+#[gpui::test]
+fn psn_sign_in_says_what_went_wrong(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &["--page", "pair"]);
+    click(cx, "psn-login");
+
+    // Typed, not pasted: nothing happens until Enter or the button.
+    cx.simulate_input("https://example.com/?code=x");
+    draw(cx);
+    assert_eq!(psn_stage(&view, cx), "waiting");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(psn_stage(&view, cx), "failed: NotRedirect");
+    assert!(fake.world().psn_codes.is_empty(), "never asked Sony");
+
+    // Editing clears the error.
+    cx.simulate_input("/");
+    draw(cx);
+    assert_eq!(psn_stage(&view, cx), "waiting");
+
+    // Sony refuses a used code.
+    fake.world().psn = Some(psn::Error::CodeRejected);
+    let used = redirect("used");
+    view.update_in(cx, |v, window, cx| {
+        v.inputs
+            .psn_redirect
+            .update(cx, |s, cx| s.set_value(used.as_str(), window, cx))
+    });
+    click(cx, "psn-fetch");
+    assert_eq!(psn_stage(&view, cx), "failed: CodeRejected");
+    assert_eq!(input_value(&view, cx, |i| &i.account), "", "nothing filled in");
+
+    // Again from the start: an empty box, then the next code works.
+    click(cx, "psn-reopen");
+    assert_eq!(psn_stage(&view, cx), "waiting");
+    assert_eq!(input_value(&view, cx, |i| &i.psn_redirect), "");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(redirect("fresh")));
+    cx.simulate_keystrokes("ctrl-v");
+    draw(cx);
+    assert_eq!(fake.world().psn_codes, ["used", "fresh"]);
+    assert_eq!(input_value(&view, cx, |i| &i.account), "AQIDBAUGBwg=");
+
+    click(cx, "psn-login");
+    click(cx, "psn-cancel");
+    assert_eq!(psn_stage(&view, cx), "closed");
+}
+
+// --- The stream -------------------------------------------------------------
+
+/// The paired console is on, so 连接 goes straight to the stream.
+fn on() -> World {
+    let mut w = home();
+    w.found[0].ready = true;
+    w
+}
+
+fn stream_says(fake: &Fake, event: StreamEvent) {
+    let events = fake.world().stream_events.clone();
+    events.lock().unwrap().push(event);
+}
+
+#[gpui::test]
+fn connecting_logs_in_then_waits_for_the_picture(cx: &mut TestAppContext) {
+    let mut world = on();
+    world.stream_answers = vec![];
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "connect-0");
+    assert_eq!(screen(&view, cx), Screen::Connecting);
+    assert_eq!(fake.world().streams, 1);
+    let current = |view: &Entity<AppView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| {
+            let c = v.connect.as_ref().unwrap();
+            c.steps[c.current].title
+        })
+    };
+    assert_eq!(current(&view, cx), "登录 PS5");
+    stream_says(&fake, StreamEvent::Connected);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(current(&view, cx), "接收画面");
+    stream_says(&fake, StreamEvent::FirstFrame);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    view.read_with(cx, |v, _| assert!(v.connect.is_none() && v.live.is_some()));
+}
+
+#[gpui::test]
+fn a_stream_that_never_shows_a_picture_gives_up(cx: &mut TestAppContext) {
+    let mut world = on();
+    world.stream_answers = vec![StreamEvent::Connected];
+    let (_, view, cx) = open(cx, world, &[]);
+    click(cx, "connect-0");
+    wait(cx, Duration::from_secs(31));
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert!(matches!(&c.failed, Some(ConnectFailure::Stream(e)) if e.contains("画面")));
+        assert!(v.live.is_none(), "the stream is ended");
+    });
+    assert!(shows(cx, "retry"));
+}
+
+#[gpui::test]
+fn a_stream_that_cannot_start_says_why(cx: &mut TestAppContext) {
+    let mut world = home();
+    world.stream_fails = Some("no route to host".into());
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "wake-connect-0");
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert!(matches!(&c.failed, Some(ConnectFailure::Stream(e)) if e.contains("no route")));
+        assert!(c.steps[0].took.is_some(), "the wake step finished");
+    });
+    click(cx, "retry");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    assert_eq!(fake.world().streams, 2);
+}
+
+fn pins(fake: &Fake) -> Vec<String> {
+    fake.world().pins.lock().unwrap().clone()
+}
+
+fn remembered(fake: &Fake) -> Option<String> {
+    fake.world().registered[0].login_pin.clone()
+}
+
+fn passcode(view: &Entity<AppView>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    view.read_with(cx, |v, _| {
+        v.connect.as_ref().and_then(|c| c.passcode.as_ref()).map(|p| match p {
+            Passcode::Remembered => "remembered",
+            Passcode::Asking { wrong: None } => "asking",
+            Passcode::Asking { wrong: Some(_) } => "asking again",
+            Passcode::Sent { .. } => "sent",
+        })
+    })
+}
+
+#[gpui::test]
+fn a_locked_console_unlocks_with_the_passcode_typed_here(cx: &mut TestAppContext) {
+    let mut world = on();
+    world.stream_answers = vec![StreamEvent::PinNeeded { incorrect: false }];
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "connect-0");
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(passcode(&view, cx), Some("asking"));
+    assert!(shows(cx, "unlock"));
+    assert!(!shows(cx, "passcode-wrong"));
+    // The console waits as long as it takes to type.
+    wait(cx, Duration::from_secs(40));
+    view.read_with(cx, |v, _| assert!(v.connect.as_ref().unwrap().failed.is_none()));
+
+    // The digit boxes have the focus; the fourth digit sends.
+    cx.simulate_keystrokes("0 4 2");
+    assert!(pins(&fake).is_empty());
+    cx.simulate_keystrokes("7");
+    draw(cx);
+    assert_eq!(pins(&fake), ["0427"]);
+    assert_eq!(passcode(&view, cx), Some("sent"));
+    assert_eq!(remembered(&fake), None, "not before the console takes it");
+
+    stream_says(&fake, StreamEvent::Connected);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(remembered(&fake).as_deref(), Some("0427"));
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert_eq!(c.steps[c.current].title, "接收画面");
+        assert!(c.passcode.is_none());
+        assert_eq!(c.steps[c.current - 1].detail.as_ref(), "已用登录密码解锁");
+    });
+    stream_says(&fake, StreamEvent::FirstFrame);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+}
+
+#[gpui::test]
+fn a_wrong_passcode_is_asked_for_again(cx: &mut TestAppContext) {
+    let mut world = on();
+    world.stream_answers = vec![StreamEvent::PinNeeded { incorrect: false }];
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "connect-0");
+    wait(cx, Duration::from_millis(100));
+    cx.simulate_keystrokes("1 1 1 1");
+    stream_says(&fake, StreamEvent::PinNeeded { incorrect: true });
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(passcode(&view, cx), Some("asking again"));
+    assert!(shows(cx, "passcode-wrong"));
+    view.read_with(cx, |v, cx| assert!(v.inputs.login_pin.read(cx).value().is_empty()));
+
+    // Not remembered this time.
+    click(cx, "remember-passcode");
+    view.read_with(cx, |v, _| assert!(!v.remember_passcode));
+    view.update_in(cx, |v, window, cx| {
+        v.inputs.login_pin.update(cx, |pin, cx| pin.focus(window, cx))
+    });
+    cx.simulate_keystrokes("2 2 2 2");
+    assert_eq!(pins(&fake), ["1111", "2222"]);
+    stream_says(&fake, StreamEvent::Connected);
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(remembered(&fake), None);
+}
+
+#[gpui::test]
+fn a_remembered_passcode_unlocks_by_itself_until_it_is_wrong(cx: &mut TestAppContext) {
+    let mut world = on();
+    world.registered[0].login_pin = Some("0427".into());
+    world.stream_answers = vec![StreamEvent::PinNeeded { incorrect: false }];
+    let (fake, view, cx) = open(cx, world, &[]);
+    click(cx, "connect-0");
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(pins(&fake), ["0427"]);
+    assert_eq!(passcode(&view, cx), Some("remembered"));
+    assert!(!shows(cx, "unlock"), "nothing to type");
+
+    // Changed on the console since: forgotten, and asked for.
+    stream_says(&fake, StreamEvent::PinNeeded { incorrect: true });
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(passcode(&view, cx), Some("asking again"));
+    assert!(shows(cx, "passcode-wrong"));
+    assert_eq!(remembered(&fake), None);
+    assert_eq!(pins(&fake), ["0427"], "not sent again");
+}
+
+#[gpui::test]
+fn the_console_ending_the_stream_goes_back_and_says_why(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    stream_says(&fake, StreamEvent::Ended(Some("远程游玩被另一台设备占用".into())));
+    wait(cx, Duration::from_millis(100));
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| assert!(v.session.is_none() && v.live.is_none()));
+}
+
+#[gpui::test]
+fn keys_stand_in_for_a_gamepad_and_the_menu_takes_them_back(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    let cross = chiaki::controller::Button::ALL
+        .iter()
+        .position(|&b| b == chiaki::controller::Button::Cross)
+        .unwrap();
+    let on_top = || *fake.world().on_top.lock().unwrap();
+    // The picture covers the window while playing.
+    assert!(on_top());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(fake.world().keys.lock().unwrap().last().unwrap().buttons, 1 << cross);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    assert_eq!(*fake.world().keys.lock().unwrap().last().unwrap(), Pad::default());
+
+    // Held keys are let go when the menu opens.
+    cx.simulate_keystrokes("w");
+    cx.simulate_keystrokes("ctrl-alt-m");
+    view.read_with(cx, |v, _| assert!(v.stream_menu));
+    assert_eq!(*fake.world().keys.lock().unwrap().last().unwrap(), Pad::default());
+    // And goes under the menu, which GPUI draws.
+    assert!(!on_top());
+    cx.simulate_keystrokes("escape");
+    assert!(on_top());
+    cx.simulate_keystrokes("ctrl-alt-m");
+    click(cx, "menu-disconnect");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+}
+
+#[gpui::test]
+fn the_picture_shows_frame_rate_and_latency(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    let hud = || fake.world().hud.lock().unwrap().clone();
+    stream(&view, cx);
+    // Nothing measured yet; how to get out says so for a while.
+    assert_eq!(hud().as_deref(), Some("帧率 -- · 延迟 -- · 按 Esc 打开菜单"));
+    *fake.world().stats.lock().unwrap() = StreamStats {
+        width: 1920,
+        height: 1080,
+        fps: 59.6,
+        rtt_ms: Some(11.6),
+        ..StreamStats::default()
+    };
+    wait(cx, Duration::from_millis(600));
+    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 12 ms · 按 Esc 打开菜单"));
+    wait(cx, Duration::from_secs(10));
+    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 12 ms"));
+    // The console stopped answering pings.
+    fake.world().stats.lock().unwrap().rtt_ms = None;
+    wait(cx, Duration::from_millis(600));
+    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 --"));
+    // Settings: 统计浮层 off.
+    view.update(cx, |v, _| v.settings.overlay = Overlay::Off);
+    wait(cx, Duration::from_millis(600));
+    assert_eq!(hud(), None);
+}
+
+#[gpui::test]
+fn the_detailed_hud_tells_network_loss_from_skipped_pictures(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    view.update(cx, |v, _| v.settings.overlay = Overlay::Detail);
+    stream(&view, cx);
+    wait(cx, Duration::from_secs(11));
+    *fake.world().stats.lock().unwrap() = StreamStats {
+        width: 1280,
+        height: 720,
+        fps: 60.0,
+        mbps: 5.8,
+        decode_ms: 3.24,
+        lost: 2,
+        skipped: 7,
+        buffer_ms: 23.4,
+        rtt_ms: Some(68.0),
+        made_share: Some(0.034),
+    };
+    wait(cx, Duration::from_millis(600));
+    assert_eq!(
+        fake.world().hud.lock().unwrap().as_deref(),
+        Some("帧率 60 · 延迟 68 ms · 5.8 Mbps · 解码 3.2 ms · 缓冲 23 ms · 丢帧 2 · 跳帧 7 · 补帧 3.4%")
+    );
+    // Doubling: half the pictures are made.
+    fake.world().stats.lock().unwrap().made_share = Some(0.5);
+    wait(cx, Duration::from_millis(600));
+    let hud = fake.world().hud.lock().unwrap().clone().unwrap();
+    assert!(hud.ends_with("跳帧 7 · 补帧 50%"), "{hud}");
+}
+
+#[gpui::test]
+fn the_host_s_interpolation_mode_goes_into_the_stream_request(cx: &mut TestAppContext) {
+    use stream::Synthesis;
+    let mut world = home();
+    world.stream_answers = vec![StreamEvent::Connected];
+    let (fake, view, cx) = open(cx, world, &[]);
+    // 自动: doubling where the screen allows; a 60 Hz one doesn't for 60 fps.
+    click(cx, "wake-connect-0");
+    assert_eq!(fake.world().asked_synthesis, Some(Synthesis::Double));
+    let got = view.read_with(cx, |v, _| v.live.as_ref().map(|l| l.stream.info().synthesis));
+    assert_eq!(got, Some(Synthesis::Conceal));
+    click(cx, "cancel");
+    // This host set to 关闭.
+    view.update(cx, |v, _| v.hosts[0].interp = Some(Interp::Off));
+    click(cx, "connect-0");
+    assert_eq!(fake.world().asked_synthesis, Some(Synthesis::Off));
+}
+
+#[gpui::test]
+fn quality_settings_go_into_the_stream_request(cx: &mut TestAppContext) {
+    let mut world = home();
+    // Stay on the connecting page, to read what it says it receives.
+    world.stream_answers = vec![StreamEvent::Connected];
+    let (fake, view, cx) = open(cx, world, &[]);
+    // Defaults: auto everything, the balanced preset's 50 ms cap.
+    click(cx, "wake-connect-0");
+    assert_eq!(fake.world().asked, Some((Quality::default(), Duration::from_millis(50))));
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert_eq!(c.steps.last().unwrap().detail.as_ref(), "局域网直连 · 1080p · 60 帧 · 15 Mbps · HEVC");
+    });
+    click(cx, "cancel");
+
+    let pick = |cx: &mut VisualTestContext, which: fn(&AppView) -> crate::app::Choice, label: &str| {
+        let choice = view.read_with(cx, |v, _| which(v));
+        let label = gpui::SharedString::from(label.to_owned());
+        choice.update(cx, |_, cx| cx.emit(gpui_component::select::SelectEvent::Confirm(Some(label))));
+        draw(cx);
+    };
+    pick(cx, |v| v.inputs.resolution.clone(), "720p");
+    pick(cx, |v| v.inputs.bitrate.clone(), "6 Mbps");
+    pick(cx, |v| v.inputs.codec.clone(), "H.264");
+    pick(cx, |v| v.inputs.jitter.clone(), "100 ms");
+    view.update(cx, |v, _| v.settings.fps = 30);
+    // Woken the first time.
+    click(cx, "connect-0");
+    let asked = Quality {
+        lines: Some(720),
+        kbps: Some(6_000),
+        fps: 30,
+        codec: Some(chiaki::session::Codec::H264),
+    };
+    assert_eq!(fake.world().asked, Some((asked, Duration::from_millis(100))));
+    view.read_with(cx, |v, _| {
+        let c = v.connect.as_ref().unwrap();
+        assert_eq!(c.steps.last().unwrap().detail.as_ref(), "局域网直连 · 720p · 30 帧 · 6 Mbps · H.264");
+    });
+}
+
+#[gpui::test]
+fn esc_opens_the_menu_and_q_in_it_leaves_the_stream(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    stream(&view, cx);
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |v, _| assert!(v.stream_menu));
+    // The hint has done its job.
+    wait(cx, Duration::from_millis(200));
+    assert_eq!(fake.world().hud.lock().unwrap().as_deref(), Some("帧率 -- · 延迟 --"));
+    // Esc again goes back to the game.
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |v, _| assert!(!v.stream_menu));
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    // Q is the gamepad's □ while playing...
+    cx.simulate_keystrokes("q");
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("q").unwrap(),
+    });
+    // ...and in the menu, the way out.
+    cx.simulate_keystrokes("escape q");
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    assert!(view.read_with(cx, |v, _| v.live.is_none()));
+}
+
+#[gpui::test]
+fn connect_on_start_wakes_the_console_and_streams(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &["--connect"]);
+    assert_eq!(screen(&view, cx), Screen::Streaming);
+    let w = fake.world();
+    assert_eq!((w.wakes, w.streams), (1, 1));
+}

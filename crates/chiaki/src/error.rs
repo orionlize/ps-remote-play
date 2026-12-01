@@ -11,6 +11,12 @@ pub struct Error(sys::ChiakiErrorCode);
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
+    /// Wraps a failure code; `code` must not be `CHIAKI_ERR_SUCCESS`.
+    pub(crate) fn from_code(code: sys::ChiakiErrorCode) -> Self {
+        debug_assert_ne!(code, sys::CHIAKI_ERR_SUCCESS);
+        Error(code)
+    }
+
     pub(crate) fn check(code: sys::ChiakiErrorCode) -> Result<()> {
         if code == sys::CHIAKI_ERR_SUCCESS {
             Ok(())

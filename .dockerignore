@@ -1,0 +1,16 @@
+# Only what `cargo build -p ps-gateway` needs (every workspace member must
+# be there for cargo to load the workspace, so tools/ stays).
+**/target
+.git
+**/.git
+client
+docs
+deploy
+scripts
+tools/gpui-proto
+third_party/chiaki-ng/android
+third_party/chiaki-ng/gui
+third_party/chiaki-ng/switch
+third_party/chiaki-ng/scripts
+third_party/chiaki-ng/third-party/curl
+third_party/chiaki-ng/third-party/cpp-steam-tools
