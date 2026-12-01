@@ -30,6 +30,11 @@ pub struct Directory {
 /// after its last answer it reads as offline here too.
 const STALE: Duration = Duration::from_secs(5);
 
+/// How often a paired console that broadcasts don't reach is asked at its
+/// own address, and how long each ask waits.
+const UNICAST_EVERY: Duration = Duration::from_secs(2);
+const UNICAST_WAIT: Duration = Duration::from_millis(1500);
+
 impl Directory {
     pub fn start(store: Store, log: &Arc<Log>) -> Result<Directory> {
         let seen: Arc<Mutex<HashMap<String, Seen>>> = Arc::default();
@@ -46,9 +51,9 @@ impl Directory {
             ..Default::default()
         };
         let for_cb = seen.clone();
-        let discovery = DiscoveryService::start(&options, log.clone(), move |hosts| {
+        let record = move |seen: &Mutex<HashMap<String, Seen>>, hosts: &[Host]| {
             let now = Instant::now();
-            let mut seen = for_cb.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
             for h in hosts {
                 if let Some(mac) = h.id.as_deref().and_then(|id| store::normalize_mac(id).ok()) {
                     seen.insert(mac, Seen {
@@ -57,7 +62,9 @@ impl Directory {
                     });
                 }
             }
-        });
+        };
+        let discovery =
+            DiscoveryService::start(&options, log.clone(), move |hosts| record(&for_cb, hosts));
         let discovery = match discovery {
             Ok(d) => Some(d),
             Err(e) => {
@@ -65,6 +72,21 @@ impl Directory {
                 None
             }
         };
+        // A console in rest mode can stop answering broadcasts while it
+        // still answers a ping sent to its own address (which is how the
+        // client finds it): ask the paired ones that went quiet directly.
+        {
+            let seen = seen.clone();
+            let store = store.clone();
+            let log = log.clone();
+            std::thread::Builder::new()
+                .name("unicast discovery".into())
+                .spawn(move || loop {
+                    std::thread::sleep(UNICAST_EVERY);
+                    ask_quiet_consoles(&store, &seen, &log, record);
+                })
+                .context("starting unicast discovery")?;
+        }
         Ok(Directory {
             store,
             seen,
@@ -111,4 +133,36 @@ impl Directory {
             .and_then(|s| s.host.addr)
             .or_else(|| paired_at.map(str::to_owned))
     }
+}
+
+/// One round of unicast discovery: every paired console with a saved
+/// address that discovery hasn't heard from lately, asked at once.
+fn ask_quiet_consoles(
+    store: &Store,
+    seen: &Mutex<HashMap<String, Seen>>,
+    log: &Arc<Log>,
+    record: impl Fn(&Mutex<HashMap<String, Seen>>, &[Host]) + Sync,
+) {
+    let Ok(saved) = store.list() else { return };
+    let quiet: Vec<Ipv4Addr> = {
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        saved
+            .iter()
+            .filter(|s| {
+                seen.get(&s.host.mac_hex())
+                    .is_none_or(|s| s.at.elapsed() > UNICAST_EVERY)
+            })
+            .filter_map(|s| s.addr.as_deref()?.parse().ok())
+            .collect()
+    };
+    std::thread::scope(|scope| {
+        for addr in quiet {
+            let record = &record;
+            scope.spawn(move || {
+                if let Ok(Some(host)) = consoles::discover_one(addr, UNICAST_WAIT, log) {
+                    record(seen, std::slice::from_ref(&host));
+                }
+            });
+        }
+    });
 }
