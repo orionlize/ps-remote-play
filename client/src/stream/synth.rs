@@ -17,6 +17,12 @@
 //!   the two go out evenly. That holds the picture back half a period. When
 //!   n is late, n − 0.5 and then n are predicted from the two before
 //!   (FR-FI-03), as in Conceal.
+//! - Lowlat (低延迟倍帧, +0 ms): the console's pictures go out when due, as
+//!   in Conceal. When n + 0.5 is due and n + 1 already waits in the jitter
+//!   buffer, n + 0.5 is made between n and n + 1, as Double does; otherwise
+//!   it is predicted from n − 1 and n (t = 1.5). Nothing waits for a later
+//!   picture; predicting is worse than making in between (docs/m0.md,
+//!   "低延迟倍帧").
 //!
 //! At a scene change T1 hands back the nearer of the two pictures instead
 //! of mixing them.
@@ -39,6 +45,9 @@ pub enum Synthesis {
     Conceal,
     /// A picture is made between every two, and missing ones are predicted.
     Double,
+    /// A picture is predicted after every one, half a period on, and
+    /// missing ones are predicted.
+    Lowlat,
 }
 
 impl Synthesis {
@@ -46,7 +55,7 @@ impl Synthesis {
     /// room for twice the frames, or is taken down to concealing.
     pub fn on_screen(self, display_hz: u32, fps: u32) -> Synthesis {
         match self {
-            Synthesis::Double if display_hz < 2 * fps => Synthesis::Conceal,
+            Synthesis::Double | Synthesis::Lowlat if display_hz < 2 * fps => Synthesis::Conceal,
             s => s,
         }
     }
@@ -75,6 +84,8 @@ pub trait Clock {
     fn period(&self) -> Duration;
     /// The next picture waiting in the jitter buffer.
     fn waiting(&self) -> Option<u64>;
+    /// Hands `f` picture `seq` if it is the next one waiting.
+    fn peek(&self, seq: u64, f: &mut dyn FnMut(&Frame));
 }
 
 /// Makes pictures: T1, or a stand-in in tests.
@@ -164,8 +175,12 @@ impl<M: Maker> Synth<M> {
         let n = f.seq;
         let pos = n as f64;
         // The jitter buffer hands pictures out in order, unless the
-        // console's counter started over.
-        if self.kept.last().is_some_and(|&k| k >= n) || self.shown.is_some_and(|s| s > pos + MAX_AHEAD) {
+        // console's counter started over. (Lowlat may have kept this one
+        // already, from the jitter buffer, to make the one before it.)
+        let early = self.shown.is_some_and(|s| s < pos);
+        if self.kept.last().is_some_and(|&k| k > n || (k == n && !early))
+            || self.shown.is_some_and(|s| s > pos + MAX_AHEAD)
+        {
             self.reset();
         }
         if let Some((old, _)) = self.held.take() {
@@ -178,7 +193,7 @@ impl<M: Maker> Synth<M> {
                 self.shown = Some(pos);
                 Out::Real(f)
             }
-            Synthesis::Conceal => {
+            Synthesis::Conceal | Synthesis::Lowlat => {
                 if shown > pos {
                     // Predicted past it already: keep it to predict from,
                     // but don't step back.
@@ -266,6 +281,17 @@ impl<M: Maker> Synth<M> {
         while next + step <= b as f64 + MAX_AHEAD && start(next + step).is_some_and(|at| at <= now) {
             next += step;
         }
+        if self.mode == Synthesis::Lowlat
+            && next == b as f64 + 0.5
+            && let Some(made) = self.make_from_waiting(b, clock)
+        {
+            if !made {
+                return Out::Nothing;
+            }
+            self.counts.between += 1;
+            self.shown = Some(next);
+            return Out::Made;
+        }
         let t = (next - a as f64) / (b - a) as f64;
         if !self.make(a, b, t) {
             return Out::Nothing;
@@ -290,7 +316,7 @@ impl<M: Maker> Synth<M> {
     }
 
     fn step(&self) -> f64 {
-        if self.mode == Synthesis::Double { 0.5 } else { 1.0 }
+        if matches!(self.mode, Synthesis::Double | Synthesis::Lowlat) { 0.5 } else { 1.0 }
     }
 
     /// How much later than due each position goes out.
@@ -315,11 +341,28 @@ impl<M: Maker> Synth<M> {
             // Far enough: the picture stops until the next one comes.
             return None;
         }
-        // The real one is waiting; it comes due by itself.
-        if clock.waiting().is_some_and(|w| w as f64 <= next.ceil()) {
+        // The real one is waiting; it comes due by itself. Lowlat doesn't
+        // wait for the one after it to make the one in between.
+        let real = if self.mode == Synthesis::Lowlat { next } else { next.ceil() };
+        if clock.waiting().is_some_and(|w| w as f64 <= real) {
             return None;
         }
         Some(next)
+    }
+
+    /// Lowlat: makes b + 0.5 between b and b + 1 if b + 1 already waits in
+    /// the jitter buffer (kept early, so it isn't uploaded again when it
+    /// comes due). None if it doesn't wait; false if synthesis stopped.
+    fn make_from_waiting(&mut self, b: u64, clock: &impl Clock) -> Option<bool> {
+        if clock.waiting() != Some(b + 1) {
+            return None;
+        }
+        let mut kept = None;
+        clock.peek(b + 1, &mut |f| kept = Some(self.keep(f)));
+        match kept? {
+            false => Some(false),
+            true => Some(self.make(b, b + 1, 0.5)),
+        }
     }
 
     /// Keeps `f` to make pictures from; false if synthesis stopped.
@@ -526,6 +569,11 @@ mod tests {
         fn waiting(&self) -> Option<u64> {
             *self.waiting.borrow()
         }
+        fn peek(&self, seq: u64, f: &mut dyn FnMut(&Frame)) {
+            if *self.waiting.borrow() == Some(seq) {
+                f(&pic(seq));
+            }
+        }
     }
 
     /// Records what it was asked; a made picture's `seq` is t × 1000.
@@ -671,6 +719,40 @@ mod tests {
     }
 
     #[test]
+    fn lowlat_shows_real_pictures_when_due_and_fills_each_half() {
+        let b = beat();
+        let mut s = Synth::new(Synthesis::Lowlat, Some(Fake::default()));
+        assert_eq!(arrive(&mut s, &b, 0, at(&b, 0.0)), "real 0");
+        assert_eq!(arrive(&mut s, &b, 1, at(&b, 1.0)), "real 1");
+        // Nothing waits: 1.5 is predicted from 0 and 1 at its time, t = 1.5.
+        let deadline = s.deadline(&b).unwrap();
+        assert_eq!(deadline, at(&b, 1.5) + GRACE);
+        assert_eq!(tick(&mut s, &b, deadline - Duration::from_millis(1)), "-");
+        assert_eq!(tick(&mut s, &b, deadline), "made 1.5");
+        assert_eq!(s.maker.as_ref().unwrap().made, [(0, 1, 1.5)]);
+        assert_eq!(arrive(&mut s, &b, 2, at(&b, 2.0)), "real 2");
+        // 3 already waits: 2.5 is made between 2 and 3, from the jitter
+        // buffer, and 3 isn't kept twice when it comes due.
+        *b.waiting.borrow_mut() = Some(3);
+        let d = s.deadline(&b).unwrap();
+        assert_eq!(tick(&mut s, &b, d), "made 0.5");
+        assert_eq!(s.maker.as_ref().unwrap().made[1], (2, 3, 0.5));
+        *b.waiting.borrow_mut() = None;
+        assert_eq!(arrive(&mut s, &b, 3, at(&b, 3.0)), "real 3");
+        assert_eq!(s.kept, [2, 3]);
+        assert_eq!(s.maker.as_ref().unwrap().kept, [0, 1, 2, 3]);
+        assert_eq!(s.cost(&b).0, Duration::ZERO);
+        // 4 is late: 3.5, 4, 4.5 and 5 from 2 and 3 (t = 1.5 to 3), up to
+        // two past the newest.
+        for p in ["1.5", "2", "2.5", "3"] {
+            let d = s.deadline(&b).unwrap();
+            assert_eq!(tick(&mut s, &b, d), format!("made {p}"));
+        }
+        assert_eq!(s.deadline(&b), None);
+        assert_eq!(s.counts, Counts { between: 1, predicted: 5 });
+    }
+
+    #[test]
     fn double_shows_a_very_late_picture_at_once() {
         let b = beat();
         let mut s = Synth::new(Synthesis::Double, Some(Fake::default()));
@@ -699,6 +781,8 @@ mod tests {
         assert_eq!(Synthesis::Double.on_screen(60, 60), Synthesis::Conceal);
         assert_eq!(Synthesis::Double.on_screen(120, 60), Synthesis::Double);
         assert_eq!(Synthesis::Off.on_screen(120, 60), Synthesis::Off);
+        assert_eq!(Synthesis::Lowlat.on_screen(60, 30), Synthesis::Lowlat);
+        assert_eq!(Synthesis::Lowlat.on_screen(60, 60), Synthesis::Conceal);
     }
 
     #[test]

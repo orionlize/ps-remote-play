@@ -162,17 +162,20 @@ pub const DISPLAY_HZ: u32 = 60;
 pub enum Interp {
     Auto,
     Double,
+    /// Doubling by prediction: no delay, worse pictures.
+    Lowlat,
     Conceal,
     Off,
 }
 
 impl Interp {
-    pub const ALL: [Interp; 4] = [Interp::Auto, Interp::Double, Interp::Conceal, Interp::Off];
+    pub const ALL: [Interp; 5] = [Interp::Auto, Interp::Double, Interp::Lowlat, Interp::Conceal, Interp::Off];
 
     pub fn label(self) -> &'static str {
         match self {
             Interp::Auto => "自动",
             Interp::Double => "倍帧",
+            Interp::Lowlat => "低延迟倍帧",
             Interp::Conceal => "丢帧补偿",
             Interp::Off => "关闭",
         }
@@ -184,6 +187,9 @@ impl Interp {
                 "屏幕刷新率达到串流帧率的 2 倍，或画面实际只有 30 fps 时倍帧；否则只在缺帧时补帧。设备过热或用电池时自动退回。"
             }
             Interp::Double => "每两帧之间插 1 帧。下一帧迟到时退回补帧，不会为了补帧多等。",
+            Interp::Lowlat => {
+                "真帧到了就上屏，不加延迟。下一帧已在缓冲里时照常在两帧之间插帧，否则用前两帧预测半帧；预测的画面比倍帧差，快速转镜头时可能错位。"
+            }
             Interp::Conceal => "只在某帧迟到或丢失时用前几帧预测一帧，不增加延迟。",
             Interp::Off => "缺帧时重复上一帧。",
         }
@@ -193,7 +199,7 @@ impl Interp {
         match self {
             Interp::Auto => "0 或倍帧延迟",
             Interp::Double => "约 +8 ms 起（60→120）",
-            Interp::Conceal | Interp::Off => "+0 ms",
+            Interp::Lowlat | Interp::Conceal | Interp::Off => "+0 ms",
         }
     }
 
@@ -205,6 +211,7 @@ impl Interp {
         use crate::stream::Synthesis;
         match self {
             Interp::Auto | Interp::Double => Synthesis::Double,
+            Interp::Lowlat => Synthesis::Lowlat,
             Interp::Conceal => Synthesis::Conceal,
             Interp::Off => Synthesis::Off,
         }
@@ -218,6 +225,8 @@ impl Interp {
             Interp::Auto => format!("屏幕 {display_hz} Hz：只在缺帧时补帧，+0 ms"),
             Interp::Double if doubles || fps == 30 => "每两帧插一帧，约 +8 ms 起".into(),
             Interp::Double => format!("屏幕 {display_hz} Hz 不够倍帧，只对 30 fps 画面生效"),
+            Interp::Lowlat if doubles || fps == 30 => "每两帧插一帧（来不及时预测），+0 ms".into(),
+            Interp::Lowlat => format!("屏幕 {display_hz} Hz 不够倍帧，只对 30 fps 画面生效"),
             Interp::Conceal => "只在缺帧时补帧，+0 ms".into(),
             Interp::Off => "缺帧时重复上一帧，+0 ms".into(),
         }

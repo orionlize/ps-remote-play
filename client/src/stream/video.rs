@@ -296,6 +296,14 @@ impl Clock for Plane {
     fn waiting(&self) -> Option<u64> {
         lock(&self.slot).jitter.next_waiting()
     }
+
+    fn peek(&self, seq: u64, f: &mut dyn FnMut(&Frame)) {
+        if let Some((s, frame)) = lock(&self.slot).jitter.front()
+            && s == seq
+        {
+            f(frame);
+        }
+    }
 }
 
 impl Layer {
@@ -1834,6 +1842,30 @@ mod tests {
         gaps.sort();
         let median = gaps[gaps.len() / 2];
         assert!(median.abs_diff(half) < Duration::from_millis(3), "{median:?}: {gaps:?}");
+    }
+
+    #[test]
+    fn low_latency_doubling_shows_real_pictures_on_time() {
+        let shown = present(30, Synthesis::Lowlat, 40, &[20], &[]);
+        let positions: Vec<u64> = shown.iter().map(|s| s.1).collect();
+        for p in 2..(39 * 2) {
+            assert!(positions.contains(&p), "{p} missing from {positions:?}");
+        }
+        // Every half after a real one is predicted, and so are 20, 20.5
+        // (and the ones past the last picture, 39).
+        let made: Vec<u64> = made(&shown).into_iter().filter(|&p| p < 78).collect();
+        assert!(made.iter().all(|p| p % 2 == 1 || *p == 40), "{made:?}");
+        assert!(made.contains(&40) && made.contains(&41), "{made:?}");
+        // The real ones go out at their time, not half a period later as
+        // with Double: within a few ms of the first one's beat.
+        let period = Duration::from_secs(1) / 30;
+        let (t0, p0, _) = shown.iter().find(|s| !s.2).copied().unwrap();
+        for &(t, p, made) in &shown {
+            if !made {
+                let due = t0 + period * ((p - p0) / 2) as u32;
+                assert!(t.saturating_duration_since(due) < Duration::from_millis(6), "{p}: {:?}", t - due);
+            }
+        }
     }
 
     fn apply(m: &[f32; 16], y: f32, u: f32, v: f32) -> [f32; 3] {

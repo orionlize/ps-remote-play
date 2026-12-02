@@ -138,6 +138,9 @@ enum Mode {
     /// Loss concealment: predict the frame(s) after the last one received
     /// from the two before (t = 2, or 3 with --ahead 2).
     Extrap,
+    /// Low-latency doubling: drop every odd frame, predict it from the two
+    /// received frames before it (t = 1.5), so no received frame waits.
+    Lowlat,
 }
 
 #[derive(Args)]
@@ -149,6 +152,10 @@ struct EvalArgs {
     /// Extrapolation: how many frames past the last received one to predict.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
     ahead: u32,
+    /// Lowlat: how far past the last received frame to predict, in received
+    /// frame intervals (1.5 is the true time; less damps wrong motion).
+    #[arg(long, default_value_t = 1.5)]
+    lowlat_t: f32,
     /// Read at most this many input frames.
     #[arg(long)]
     frames: Option<usize>,
@@ -406,6 +413,48 @@ fn eval(args: &EvalArgs) -> Result<()> {
                 (a, a_slot) = (b, b_slot);
             }
         }
+        Mode::Lowlat => {
+            // Received: even frames. Odd frame 2k+1 is predicted from 2k-2, 2k.
+            let f0 = src.next()?.context("the clip has no frames")?;
+            t1.upload(0, &f0)?;
+            // Frame 1: nothing to predict from yet, so frame 0 is shown again.
+            src.next()?;
+            if let Some(w) = &mut writer {
+                w.write(&f0)?;
+                w.write(&f0)?;
+            }
+            let f2 = src.next()?.context("the clip is too short")?;
+            let mut upload = t1.upload(1, &f2)?;
+            if let Some(w) = &mut writer {
+                w.write(&f2)?;
+            }
+            let (mut sa, mut sb) = (0, 1);
+            let mut last = f2;
+            loop {
+                let Some(truth) = src.next()? else { break };
+                let synth = t1.synthesize(sa, sb, args.lowlat_t, Some(&mut out))?;
+                rows.push(Row {
+                    frame: src.read - 1,
+                    t1: metrics::score(&out, &truth),
+                    repeat: metrics::score(&last, &truth),
+                    blend: None,
+                    upload,
+                    synth,
+                    roi: roi(&out, &last, None, &truth),
+                });
+                if let Some(w) = &mut writer {
+                    w.write(&out)?;
+                }
+                progress(&rows);
+                let Some(next) = src.next()? else { break };
+                upload = t1.upload(sa, &next)?;
+                std::mem::swap(&mut sa, &mut sb);
+                if let Some(w) = &mut writer {
+                    w.write(&next)?;
+                }
+                last = next;
+            }
+        }
         Mode::Extrap => {
             let ahead = args.ahead as usize;
             let t = 1.0 + ahead as f32;
@@ -460,6 +509,7 @@ fn eval(args: &EvalArgs) -> Result<()> {
 
     let what = match args.mode {
         Mode::Interp => "interp, t = 0.5: odd frames rebuilt from their neighbours".to_owned(),
+        Mode::Lowlat => "lowlat, t = 1.5: odd frames predicted from the two even frames before".to_owned(),
         Mode::Extrap => format!(
             "extrap, t = {}: frame k+{} predicted from k-1 and k",
             1 + args.ahead,

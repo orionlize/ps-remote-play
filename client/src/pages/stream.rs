@@ -134,6 +134,7 @@ fn synthesis_label(s: stream::Synthesis) -> &'static str {
         stream::Synthesis::Off => "补帧关闭",
         stream::Synthesis::Conceal => "补帧：丢帧补偿",
         stream::Synthesis::Double => "补帧：倍帧",
+        stream::Synthesis::Lowlat => "补帧：低延迟倍帧",
     }
 }
 

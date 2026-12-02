@@ -176,6 +176,11 @@ impl<T> JitterBuffer<T> {
         self.queue.front().map(|(seq, _, _)| *seq)
     }
 
+    /// The next picture, if one waits, before it is due.
+    pub fn front(&self) -> Option<(u64, &T)> {
+        self.queue.front().map(|(seq, _, t)| (*seq, t))
+    }
+
     /// When picture `seq` is due, or would be if it came now; fractions are
     /// the times between two. None before the first picture.
     pub fn due_at(&self, seq: f64) -> Option<Instant> {
