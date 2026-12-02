@@ -22,6 +22,7 @@ const ME_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/me.spv"));
 const SPLAT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/splat.spv"));
 const CUT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cut.spv"));
 const SYNTH_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/synth.spv"));
+const SYNTH_F16_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/synth_f16.spv"));
 
 /// Motion search block size in level pixels (`BLOCK` in common.glsl).
 const BLOCK: u32 = 8;
@@ -232,6 +233,7 @@ struct SplatPc {
     grid: [i32; 2],
     block: f32,
     dt: f32,
+    coarse_count: i32,
 }
 
 #[repr(C)]
@@ -267,7 +269,7 @@ struct SynthPc {
 // first, so there is no padding on either side).
 const _: () = assert!(size_of::<DownPc>() == 16);
 const _: () = assert!(size_of::<MePc>() == 80);
-const _: () = assert!(size_of::<SplatPc>() == 16);
+const _: () = assert!(size_of::<SplatPc>() == 20);
 const _: () = assert!(size_of::<CutPc>() == 36);
 const _: () = assert!(size_of::<SynthPc>() == 48);
 
@@ -276,11 +278,54 @@ fn bytes<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) }
 }
 
+/// Packs planar U and V into interleaved UV (NV12) in 16-byte vectorizable chunks.
+fn interleave_uv(u: &[u8], v: &[u8], dst: &mut [u8]) {
+    let mut uc = u.chunks_exact(16);
+    let mut vc = v.chunks_exact(16);
+    let mut dc = dst.chunks_exact_mut(32);
+    for ((u16, v16), d32) in uc.by_ref().zip(vc.by_ref()).zip(dc.by_ref()) {
+        for i in 0..16 {
+            d32[2 * i] = u16[i];
+            d32[2 * i + 1] = v16[i];
+        }
+    }
+    for ((pair, &u), &v) in dc
+        .into_remainder()
+        .chunks_exact_mut(2)
+        .zip(uc.remainder())
+        .zip(vc.remainder())
+    {
+        pair[0] = u;
+        pair[1] = v;
+    }
+}
+
+/// Unpacks interleaved UV (NV12) into planar U and V in 16-byte vectorizable chunks.
+fn deinterleave_uv(src: &[u8], u: &mut [u8], v: &mut [u8]) {
+    let mut sc = src.chunks_exact(32);
+    let mut uc = u.chunks_exact_mut(16);
+    let mut vc = v.chunks_exact_mut(16);
+    for ((s32, u16), v16) in sc.by_ref().zip(uc.by_ref()).zip(vc.by_ref()) {
+        for i in 0..16 {
+            u16[i] = s32[2 * i];
+            v16[i] = s32[2 * i + 1];
+        }
+    }
+    for ((pair, u), v) in sc
+        .remainder()
+        .chunks_exact(2)
+        .zip(uc.into_remainder())
+        .zip(vc.into_remainder())
+    {
+        *u = pair[0];
+        *v = pair[1];
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Pipe {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
-    set_layout: vk::DescriptorSetLayout,
 }
 
 #[derive(Clone, Copy)]
@@ -319,7 +364,9 @@ struct Owned {
     views: Vec<vk::ImageView>,
     buffers: Vec<(vk::Buffer, vk::DeviceMemory)>,
     samplers: Vec<vk::Sampler>,
-    pipes: Vec<Pipe>,
+    pipelines: Vec<vk::Pipeline>,
+    layouts: Vec<vk::PipelineLayout>,
+    set_layouts: Vec<vk::DescriptorSetLayout>,
     pool: vk::CommandPool,
     fence: vk::Fence,
     queries: vk::QueryPool,
@@ -333,7 +380,9 @@ impl Owned {
             views: Vec::new(),
             buffers: Vec::new(),
             samplers: Vec::new(),
-            pipes: Vec::new(),
+            pipelines: Vec::new(),
+            layouts: Vec::new(),
+            set_layouts: Vec::new(),
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             queries: vk::QueryPool::null(),
@@ -497,10 +546,20 @@ impl Owned {
         bindings: &[vk::DescriptorType],
         push_size: u32,
     ) -> Result<Pipe> {
+        Ok(self.pipe_variants(spv, bindings, push_size, &[&[]])?[0])
+    }
+
+    /// Creates one compute pipeline per specialization-constant list, sharing
+    /// the descriptor-set layout, pipeline layout, and shader module.
+    fn pipe_variants(
+        &mut self,
+        spv: &[u8],
+        bindings: &[vk::DescriptorType],
+        push_size: u32,
+        variants: &[&[i32]],
+    ) -> Result<Vec<Pipe>> {
         let code = ash::util::read_spv(&mut Cursor::new(spv)).context("reading SPIR-V")?;
         let d = self.gpu.device.clone();
-        let index = self.pipes.len();
-        self.pipes.push(Pipe::default());
         let set_bindings: Vec<_> = bindings
             .iter()
             .enumerate()
@@ -512,8 +571,8 @@ impl Owned {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        // SAFETY: valid create infos; every handle is recorded in self.pipes
-        // as soon as it exists, so Drop cleans up after a failure.
+        // SAFETY: valid create infos; every handle is recorded on self as soon
+        // as it exists, so Drop cleans up after a failure.
         unsafe {
             let set_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default()
@@ -521,7 +580,7 @@ impl Owned {
                     .bindings(&set_bindings),
                 None,
             )?;
-            self.pipes[index].set_layout = set_layout;
+            self.set_layouts.push(set_layout);
             let ranges = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::COMPUTE,
                 offset: 0,
@@ -534,23 +593,62 @@ impl Owned {
                     .push_constant_ranges(&ranges),
                 None,
             )?;
-            self.pipes[index].layout = layout;
+            self.layouts.push(layout);
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(layout);
-            let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+
+            let entries_list: Vec<Vec<vk::SpecializationMapEntry>> = variants
+                .iter()
+                .map(|vals| {
+                    (0..vals.len())
+                        .map(|i| vk::SpecializationMapEntry {
+                            constant_id: i as u32,
+                            offset: (i * size_of::<i32>()) as u32,
+                            size: size_of::<i32>(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let data_list: Vec<Vec<u8>> = variants
+                .iter()
+                .map(|vals| vals.iter().flat_map(|v| v.to_ne_bytes()).collect())
+                .collect();
+            let spec_infos: Vec<vk::SpecializationInfo<'_>> = entries_list
+                .iter()
+                .zip(&data_list)
+                .map(|(entries, data)| {
+                    vk::SpecializationInfo::default()
+                        .map_entries(entries)
+                        .data(data)
+                })
+                .collect();
+            let infos: Vec<_> = spec_infos
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| {
+                    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main");
+                    if !variants[idx].is_empty() {
+                        stage = stage.specialization_info(spec);
+                    }
+                    vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(layout)
+                })
+                .collect();
+            let res = d.create_compute_pipelines(vk::PipelineCache::null(), &infos, None);
             d.destroy_shader_module(module, None);
-            self.pipes[index].pipeline = pipeline
+            let created = res
                 .map_err(|(_, e)| e)
-                .context("creating a compute pipeline")?[0];
+                .context("creating compute pipelines")?;
+            self.pipelines.extend_from_slice(&created);
+            Ok(created
+                .into_iter()
+                .map(|pipeline| Pipe { pipeline, layout })
+                .collect())
         }
-        Ok(self.pipes[index])
     }
 }
 
@@ -569,10 +667,14 @@ impl Drop for Owned {
                     .unwrap_or_else(|e| e.into_inner());
                 let _ = d.queue_wait_idle(self.gpu.queue);
             }
-            for p in &self.pipes {
-                d.destroy_pipeline(p.pipeline, None);
-                d.destroy_pipeline_layout(p.layout, None);
-                d.destroy_descriptor_set_layout(p.set_layout, None);
+            for &p in &self.pipelines {
+                d.destroy_pipeline(p, None);
+            }
+            for &l in &self.layouts {
+                d.destroy_pipeline_layout(l, None);
+            }
+            for &sl in &self.set_layouts {
+                d.destroy_descriptor_set_layout(sl, None);
             }
             for &s in &self.samplers {
                 d.destroy_sampler(s, None);
@@ -611,7 +713,8 @@ pub struct T1 {
     cost_history: f32,
     history_calls: u32,
     verdict: Buf,
-    /// Extrapolation: which block of B lands on each block at time t.
+    /// Extrapolation: cleaned/temporally-damped motion field and claims.
+    extrap_field: Buf,
     claims: Buf,
     out_y: vk::Image,
     out_y_view: vk::ImageView,
@@ -621,11 +724,21 @@ pub struct T1 {
     readback: Buf,
     sampler: vk::Sampler,
     down: Pipe,
-    me: Pipe,
+    /// Specialized ME pipelines:
+    /// index = `(FINEST << 2) | (EXTRAP << 1) | SPARSE` (8 variants).
+    me: [Pipe; 8],
     splat: Pipe,
     cut: Pipe,
-    synth: Pipe,
+    /// Specialized synth pipelines: 0 = interp, 1 = extrap.
+    synth: [Pipe; 2],
     cmd: vk::CommandBuffer,
+    /// True when `cmd` was submitted via `*_async` and `owned.fence` has not
+    /// been waited for yet.
+    in_flight: bool,
+    /// True when the in-flight async submit was a synthesis (so `wait_idle`
+    /// must collect `verdict` and its GPU timestamp).
+    pending_synth: bool,
+    last_submit: Option<Instant>,
 }
 
 // SAFETY: the raw pointers are mappings of memory T1 owns, used only through
@@ -651,13 +764,13 @@ fn check_params(width: u32, height: u32, params: &Params) -> Result<()> {
 }
 
 /// The motion fields of the levels searched (finest first), the previous
-/// call's finest field and the claims buffer.
+/// call's finest field, the cleaned extrapolation field, and the claims buffer.
 fn field_buffers(
     o: &mut Owned,
     width: u32,
     height: u32,
     params: &Params,
-) -> Result<(Vec<Field>, Field, Buf)> {
+) -> Result<(Vec<Field>, Field, Buf, Buf)> {
     let grid = |l: u32| {
         let w = (width >> l).max(1);
         let h = (height >> l).max(1);
@@ -681,12 +794,17 @@ fn field_buffers(
         buf: o.buffer(u64::from(g[0] * g[1]) * FIELD_ENTRY, usage, false)?,
         grid: g,
     };
+    let extrap_field = o.buffer(
+        u64::from(g[0] * g[1]) * FIELD_ENTRY,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        false,
+    )?;
     let claims = o.buffer(
         u64::from(g[0] * g[1]) * 4,
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
         false,
     )?;
-    Ok((fields, prev, claims))
+    Ok((fields, prev, extrap_field, claims))
 }
 
 impl T1 {
@@ -743,7 +861,7 @@ impl T1 {
         let out_uv = o.image(width / 2, height / 2, vk::Format::R8G8_UNORM, 1, out_usage)?;
         let out_uv_view = o.view(out_uv, vk::Format::R8G8_UNORM, 0, 1)?;
 
-        let (fields, prev, claims) = field_buffers(&mut o, width, height, &params)?;
+        let (fields, prev, extrap_field, claims) = field_buffers(&mut o, width, height, &params)?;
         let verdict = o.buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
         let frame_bytes = Frame::size(width, height) as u64;
         let staging = o.buffer(frame_bytes, vk::BufferUsageFlags::TRANSFER_SRC, true)?;
@@ -756,7 +874,7 @@ impl T1 {
             &[D::COMBINED_IMAGE_SAMPLER, D::STORAGE_IMAGE],
             size_of::<DownPc>() as u32,
         )?;
-        let me = o.pipe(
+        let me_vec = o.pipe_variants(
             ME_SPV,
             &[
                 D::COMBINED_IMAGE_SAMPLER,
@@ -766,10 +884,27 @@ impl T1 {
                 D::STORAGE_BUFFER,
             ],
             size_of::<MePc>() as u32,
+            &[
+                // [SPARSE, EXTRAP, FINEST]; idx = (FINEST << 2) | (EXTRAP << 1) | SPARSE
+                &[0, 0, 0], // 0: coarse dense interp
+                &[1, 0, 0], // 1: coarse sparse interp
+                &[0, 1, 0], // 2: coarse dense extrap
+                &[1, 1, 0], // 3: coarse sparse extrap
+                &[0, 0, 1], // 4: finest dense interp
+                &[1, 0, 1], // 5: finest sparse interp
+                &[0, 1, 1], // 6: finest dense extrap
+                &[1, 1, 1], // 7: finest sparse extrap
+            ],
         )?;
+        let me: [Pipe; 8] = me_vec.try_into().ok().expect("8 ME variants");
         let splat = o.pipe(
             SPLAT_SPV,
-            &[D::STORAGE_BUFFER, D::STORAGE_BUFFER],
+            &[
+                D::STORAGE_BUFFER,
+                D::STORAGE_BUFFER,
+                D::STORAGE_BUFFER,
+                D::STORAGE_BUFFER,
+            ],
             size_of::<SplatPc>() as u32,
         )?;
         let cut = o.pipe(
@@ -782,8 +917,13 @@ impl T1 {
             ],
             size_of::<CutPc>() as u32,
         )?;
-        let synth = o.pipe(
-            SYNTH_SPV,
+        let synth_spv = if o.gpu.shader_float16 {
+            SYNTH_F16_SPV
+        } else {
+            SYNTH_SPV
+        };
+        let synth_vec = o.pipe_variants(
+            synth_spv,
             &[
                 D::COMBINED_IMAGE_SAMPLER,
                 D::COMBINED_IMAGE_SAMPLER,
@@ -796,7 +936,9 @@ impl T1 {
                 D::STORAGE_BUFFER,
             ],
             size_of::<SynthPc>() as u32,
+            &[&[0], &[1]],
         )?;
+        let synth: [Pipe; 2] = synth_vec.try_into().ok().expect("2 synth variants");
 
         // SAFETY: allocates from the pool T1 owns.
         let cmd = unsafe {
@@ -820,6 +962,7 @@ impl T1 {
             cost_history: 0.0,
             history_calls: 0,
             verdict,
+            extrap_field,
             claims,
             out_y,
             out_y_view,
@@ -834,6 +977,9 @@ impl T1 {
             cut,
             synth,
             cmd,
+            in_flight: false,
+            pending_synth: false,
+            last_submit: None,
         };
         t1.init_layouts()?;
         Ok(t1)
@@ -848,16 +994,18 @@ impl T1 {
     /// pyramid levels is fixed at creation. (A changed `me_finest` gets new
     /// motion fields; the old ones are freed with T1.)
     pub fn set_params(&mut self, params: Params) -> Result<()> {
+        self.wait_idle()?;
         ensure!(
             params.levels == self.params.levels,
             "levels are fixed at creation"
         );
         check_params(self.width, self.height, &params)?;
         if params.me_finest != self.params.me_finest {
-            let (fields, prev, claims) =
+            let (fields, prev, extrap_field, claims) =
                 field_buffers(&mut self.owned, self.width, self.height, &params)?;
             self.fields = fields;
             self.prev = prev;
+            self.extrap_field = extrap_field;
             self.claims = claims;
             self.has_prev = false;
             // Costs on another level aren't comparable.
@@ -871,6 +1019,160 @@ impl T1 {
     /// Number of source frame slots.
     pub fn slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Output NV12 image views (`R8_UNORM` luma, `R8G8_UNORM` interleaved
+    /// chroma), permanently in `vk::ImageLayout::GENERAL`. Valid until `T1`
+    /// is dropped.
+    pub fn output_views(&self) -> (vk::ImageView, vk::ImageView) {
+        (self.out_y_view, self.out_uv_view)
+    }
+
+    /// Source slot NV12 image views (mip-0 `R8_UNORM` luma, `R8G8_UNORM`
+    /// interleaved chroma), permanently in `vk::ImageLayout::GENERAL`.
+    pub fn slot_views(&self, slot: usize) -> Option<(vk::ImageView, vk::ImageView)> {
+        self.slots.get(slot).map(|s| (s.levels[0], s.chroma_view))
+    }
+
+    /// Waits for any in-flight async upload or synthesis to finish. If it was
+    /// a synthesis, updates scene-cut history and returns its GPU time (ms;
+    /// wall time when the queue has no timestamps).
+    pub fn wait_idle(&mut self) -> Result<Option<f64>> {
+        if !self.in_flight {
+            return Ok(None);
+        }
+        let d = &self.owned.gpu.device;
+        // SAFETY: `in_flight` guarantees `fence` was submitted and not reset.
+        let waited = unsafe { d.wait_for_fences(&[self.owned.fence], true, u64::MAX) };
+        let wall_ms = self
+            .last_submit
+            .take()
+            .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        // SAFETY: fence is signalled (or wait failed); reset before returning.
+        unsafe { d.reset_fences(&[self.owned.fence])? };
+        self.in_flight = false;
+        let was_synth = std::mem::take(&mut self.pending_synth);
+        waited.context("waiting for the GPU")?;
+        if !was_synth {
+            return Ok(None);
+        }
+        // SAFETY: host-visible verdict buffer written by the finished submit.
+        let verdict = unsafe { std::ptr::read_volatile(self.verdict.ptr.cast::<[u32; 4]>()) };
+        let scene_cut = verdict[0] != 0;
+        let mean_cost = f32::from_bits(verdict[1]);
+        self.record_cost(scene_cut, mean_cost);
+        let gpu_ms = if self.owned.gpu.has_timestamps() {
+            self.read_timestamps(2)?[0]
+        } else {
+            wall_ms
+        };
+        Ok(Some(gpu_ms))
+    }
+
+    fn record_cost(&mut self, scene_cut: bool, mean_cost: f32) {
+        if !scene_cut && mean_cost.is_finite() {
+            self.cost_history = if self.history_calls == 0 {
+                mean_cost
+            } else {
+                self.cost_history + HISTORY_WEIGHT * (mean_cost - self.cost_history)
+            };
+            self.history_calls = self.history_calls.saturating_add(1);
+        }
+    }
+
+    /// Copies a frame into `slot` and builds its pyramid asynchronously on the
+    /// queue (without blocking on a fence). Ends with a barrier making the
+    /// slot readable by compute and fragment shaders on the same queue.
+    /// Returns the GPU time (ms) of the previous async synthesis, if any.
+    pub fn upload_planes_async(&mut self, slot: usize, planes: [&[u8]; 3]) -> Result<Option<f64>> {
+        ensure!(slot < self.slots.len(), "no slot {slot}");
+        self.check_planes([planes[0].len(), planes[1].len(), planes[2].len()])?;
+        let (cmd, prev_ms) = self.begin_fast(false)?;
+        self.stage_planes(planes);
+        self.record_upload_copy(cmd, slot);
+        self.barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        );
+        self.record_pyramid(cmd, slot, None);
+        self.submit_async(false)?;
+        Ok(prev_ms)
+    }
+
+    /// Synthesizes into T1's GPU output images (`output_views()`) without
+    /// readback and without blocking on a fence. Ends with a barrier making
+    /// `output_views()` readable by fragment shaders on the same queue.
+    /// Returns the GPU time (ms) of the previous async synthesis, if any.
+    pub fn synthesize_gpu_async(&mut self, a: usize, b: usize, t: f32) -> Result<Option<f64>> {
+        self.check_synth_args(a, b, t)?;
+        let (cmd, prev_ms) = self.begin_fast(true)?;
+        self.record_synth_passes(cmd, a, b, t, false);
+        self.timestamp(cmd, 1);
+        self.barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        );
+        self.submit_async(true)?;
+        std::mem::swap(&mut self.fields[0], &mut self.prev);
+        self.has_prev = true;
+        Ok(prev_ms)
+    }
+
+    /// Uploads `planes` into `slot`, builds its pyramid, and synthesizes
+    /// `(a, b, t)` into `output_views()` in a single GPU submission with no
+    /// intermediate fence stall and no readback.
+    pub fn upload_and_synthesize_gpu_async(
+        &mut self,
+        slot: usize,
+        planes: [&[u8]; 3],
+        a: usize,
+        b: usize,
+        t: f32,
+    ) -> Result<Option<f64>> {
+        ensure!(slot < self.slots.len(), "no slot {slot}");
+        self.check_planes([planes[0].len(), planes[1].len(), planes[2].len()])?;
+        self.check_synth_args(a, b, t)?;
+        let (cmd, prev_ms) = self.begin_fast(false)?;
+        self.stage_planes(planes);
+        self.record_upload_copy(cmd, slot);
+        self.barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        );
+        if self.owned.queries != vk::QueryPool::null() {
+            // SAFETY: recording into our command buffer.
+            unsafe {
+                self.owned
+                    .gpu
+                    .device
+                    .cmd_reset_query_pool(cmd, self.owned.queries, 0, 2);
+            }
+        }
+        // Time pyramid + synthesis together (same metric as T1 total).
+        self.timestamp(cmd, 0);
+        self.record_pyramid(cmd, slot, None);
+        self.record_synth_passes(cmd, a, b, t, false);
+        self.timestamp(cmd, 1);
+        self.barrier(
+            cmd,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        );
+        self.submit_async(true)?;
+        std::mem::swap(&mut self.fields[0], &mut self.prev);
+        self.has_prev = true;
+        Ok(prev_ms)
     }
 
     /// The motion field of the last [`T1::synthesize`] call on the finest
@@ -970,25 +1272,17 @@ impl T1 {
         Ok(())
     }
 
-    fn copy_in(
-        &mut self,
-        slot: usize,
-        [y, u, v]: [&[u8]; 3],
-        pyramid: bool,
-    ) -> Result<UploadStats> {
-        ensure!(slot < self.slots.len(), "no slot {slot}");
-        self.check_planes([y.len(), u.len(), v.len()])?;
+    fn stage_planes(&mut self, [y, u, v]: [&[u8]; 3]) {
         let n = (self.width * self.height) as usize;
         // SAFETY: the staging buffer is Frame::size bytes, mapped, and not in
-        // use by the GPU (every submit is waited for).
+        // use by the GPU (caller waited via `begin` / `begin_fast`).
         let staging = unsafe { std::slice::from_raw_parts_mut(self.staging.ptr, n + n / 2) };
         staging[..n].copy_from_slice(y);
-        for ((dst, &u), &v) in staging[n..].chunks_exact_mut(2).zip(u).zip(v) {
-            dst[0] = u;
-            dst[1] = v;
-        }
+        interleave_uv(u, v, &mut staging[n..]);
+    }
 
-        let cmd = self.begin()?;
+    fn record_upload_copy(&self, cmd: vk::CommandBuffer, slot: usize) {
+        let n = (self.width * self.height) as usize;
         let d = &self.owned.gpu.device;
         let s = &self.slots[slot];
         let layers = vk::ImageSubresourceLayers {
@@ -1027,6 +1321,19 @@ impl T1 {
                     })],
             );
         }
+    }
+
+    fn copy_in(
+        &mut self,
+        slot: usize,
+        planes: [&[u8]; 3],
+        pyramid: bool,
+    ) -> Result<UploadStats> {
+        ensure!(slot < self.slots.len(), "no slot {slot}");
+        self.check_planes([planes[0].len(), planes[1].len(), planes[2].len()])?;
+        let cmd = self.begin()?;
+        self.stage_planes(planes);
+        self.record_upload_copy(cmd, slot);
         self.timestamp(cmd, 1);
         self.barrier(
             cmd,
@@ -1036,7 +1343,7 @@ impl T1 {
             vk::AccessFlags::SHADER_READ,
         );
         if pyramid {
-            self.record_pyramid(cmd, slot, 2);
+            self.record_pyramid(cmd, slot, Some(2));
         } else {
             self.timestamp(cmd, 2);
         }
@@ -1054,9 +1361,21 @@ impl T1 {
     pub fn rebuild_pyramid(&mut self, slot: usize) -> Result<f64> {
         ensure!(slot < self.slots.len(), "no slot {slot}");
         let cmd = self.begin()?;
-        self.record_pyramid(cmd, slot, 1);
+        self.record_pyramid(cmd, slot, Some(1));
         self.submit()?;
         Ok(self.read_timestamps(2)?[0])
+    }
+
+    fn check_synth_args(&self, a: usize, b: usize, t: f32) -> Result<()> {
+        ensure!(
+            a < self.slots.len() && b < self.slots.len() && a != b,
+            "bad slots {a}, {b}"
+        );
+        ensure!(
+            t.is_finite() && t > 0.0 && t != 1.0,
+            "t must be in (0, 1) or above 1, got {t}"
+        );
+        Ok(())
     }
 
     /// Makes the frame at time `t` (A = slot `a` at 0, B = slot `b` at 1) and,
@@ -1085,176 +1404,12 @@ impl T1 {
         t: f32,
         out: Option<[&mut [u8]; 3]>,
     ) -> Result<SynthStats> {
-        ensure!(
-            a < self.slots.len() && b < self.slots.len() && a != b,
-            "bad slots {a}, {b}"
-        );
-        ensure!(
-            t.is_finite() && t > 0.0 && t != 1.0,
-            "t must be in (0, 1) or above 1, got {t}"
-        );
+        self.check_synth_args(a, b, t)?;
         if let Some([y, u, v]) = &out {
             self.check_planes([y.len(), u.len(), v.len()])?;
         }
-        let p = self.params;
-        // Prediction searches on B's grid and carries the field forward.
-        let extrap = t > 1.0;
         let cmd = self.begin()?;
-
-        let temporal = self.has_prev && p.temporal;
-        let prev_block = (BLOCK << p.me_finest) as f32;
-        for i in (0..self.fields.len()).rev() {
-            let level = p.me_finest + i as u32;
-            let field = self.fields[i];
-            let coarse = self.fields.get(i + 1).copied();
-            let pc = MePc {
-                level_size: [
-                    (self.width >> level).max(1) as f32,
-                    (self.height >> level).max(1) as f32,
-                ],
-                grid: [field.grid[0] as i32, field.grid[1] as i32],
-                coarse_grid: coarse.map_or([0, 0], |c| [c.grid[0] as i32, c.grid[1] as i32]),
-                prev_grid: if temporal {
-                    [self.prev.grid[0] as i32, self.prev.grid[1] as i32]
-                } else {
-                    [0, 0]
-                },
-                prev_block: [prev_block; 2],
-                lod: level as f32,
-                scale: (1u32 << level) as f32,
-                t: if extrap { 1.0 } else { t },
-                lambda: p.lambda,
-                temporal_lambda: if level >= TEMPORAL_COARSE_LEVEL {
-                    p.temporal_lambda
-                } else {
-                    p.lambda
-                },
-                // Coarse levels have little texture left, so a bias there
-                // would pin slow-looking motion to zero for good.
-                zero_bias: if i == 0 { p.zero_bias } else { 0.0 },
-                search: p.search,
-                subpel: if i == 0 { p.subpel as i32 } else { 0 },
-                sparse: i32::from(p.sparse && i == 0),
-                steps: p.steps,
-            };
-            let binds = [
-                Bind::Sampled(self.slots[a].pyramid),
-                Bind::Sampled(self.slots[b].pyramid),
-                Bind::Buffer(coarse.unwrap_or(self.prev).buf.buffer),
-                Bind::Buffer(self.prev.buf.buffer),
-                Bind::Buffer(field.buf.buffer),
-            ];
-            self.dispatch(
-                cmd,
-                &self.me,
-                &binds,
-                bytes(&pc),
-                [field.grid[0], field.grid[1]],
-            );
-            if i == 0 {
-                self.timestamp(cmd, 1);
-                if !extrap {
-                    // No carry-forward stage: an empty interval, without the
-                    // barrier that stage would need.
-                    self.timestamp(cmd, 2);
-                }
-            }
-            self.compute_barrier(cmd);
-        }
-
-        let finest = self.fields[0];
-        if extrap {
-            let d = &self.owned.gpu.device;
-            // SAFETY: recording into our command buffer; the claims buffer is
-            // ours and has TRANSFER_DST usage.
-            unsafe { d.cmd_fill_buffer(cmd, self.claims.buffer, 0, vk::WHOLE_SIZE, 0) };
-            self.barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-            );
-            let pc = SplatPc {
-                grid: [finest.grid[0] as i32, finest.grid[1] as i32],
-                block: prev_block,
-                dt: t - 1.0,
-            };
-            let binds = [
-                Bind::Buffer(finest.buf.buffer),
-                Bind::Buffer(self.claims.buffer),
-            ];
-            self.dispatch(
-                cmd,
-                &self.splat,
-                &binds,
-                bytes(&pc),
-                [(finest.grid[0] * finest.grid[1]).div_ceil(64), 1],
-            );
-            self.timestamp(cmd, 2);
-            self.compute_barrier(cmd);
-        }
-
-        let pc = CutPc {
-            count: finest.grid[0] * finest.grid[1],
-            mean_limit: p.cut_mean,
-            bad_cost: p.cut_bad_cost,
-            bad_limit: p.cut_bad_fraction,
-            spike_limit: if self.history_calls >= HISTORY_MIN_CALLS {
-                (p.cut_spike * self.cost_history).max(p.cut_spike_min)
-            } else {
-                f32::MAX
-            },
-            hist_lod: HIST_LEVEL.min(p.levels - 1) as i32,
-            hist_cost: p.cut_hist_cost,
-            hist_spike: if self.history_calls >= HISTORY_MIN_CALLS {
-                p.cut_hist_spike * self.cost_history
-            } else {
-                0.0
-            },
-            hist_limit: p.cut_hist,
-        };
-        let binds = [
-            Bind::Buffer(finest.buf.buffer),
-            Bind::Buffer(self.verdict.buffer),
-            Bind::Sampled(self.slots[a].pyramid),
-            Bind::Sampled(self.slots[b].pyramid),
-        ];
-        self.dispatch(cmd, &self.cut, &binds, bytes(&pc), [1, 1]);
-        self.timestamp(cmd, 3);
-        self.compute_barrier(cmd);
-
-        let pc = SynthPc {
-            size: [self.width as f32, self.height as f32],
-            grid: [finest.grid[0] as i32, finest.grid[1] as i32],
-            block: prev_block,
-            t,
-            sigma: p.sigma,
-            zero_prior: p.zero_prior,
-            smooth_prior: p.smooth_prior,
-            static_limit: p.static_limit,
-            static_texture: p.static_texture,
-            splat: i32::from(extrap),
-        };
-        let binds = [
-            Bind::Sampled(self.slots[a].pyramid),
-            Bind::Sampled(self.slots[a].chroma_view),
-            Bind::Sampled(self.slots[b].pyramid),
-            Bind::Sampled(self.slots[b].chroma_view),
-            Bind::Buffer(finest.buf.buffer),
-            Bind::Buffer(self.verdict.buffer),
-            Bind::Storage(self.out_y_view),
-            Bind::Storage(self.out_uv_view),
-            Bind::Buffer(self.claims.buffer),
-        ];
-        self.dispatch(
-            cmd,
-            &self.synth,
-            &binds,
-            bytes(&pc),
-            [(self.width / 2).div_ceil(8), (self.height / 2).div_ceil(8)],
-        );
-        self.timestamp(cmd, 4);
+        self.record_synth_passes(cmd, a, b, t, true);
 
         let n = (self.width * self.height) as usize;
         if out.is_some() {
@@ -1323,10 +1478,7 @@ impl T1 {
             // the finished submit.
             let src = unsafe { std::slice::from_raw_parts(self.readback.ptr, n + n / 2) };
             y.copy_from_slice(&src[..n]);
-            for ((pair, u), v) in src[n..].chunks_exact(2).zip(u.iter_mut()).zip(v.iter_mut()) {
-                *u = pair[0];
-                *v = pair[1];
-            }
+            deinterleave_uv(&src[n..], u, v);
         }
 
         // This field seeds the next call.
@@ -1344,19 +1496,208 @@ impl T1 {
             bad_fraction: f32::from_bits(verdict[2]),
             hist_change: f32::from_bits(verdict[3]),
         };
-        if !stats.scene_cut && stats.mean_cost.is_finite() {
-            self.cost_history = if self.history_calls == 0 {
-                stats.mean_cost
-            } else {
-                self.cost_history + HISTORY_WEIGHT * (stats.mean_cost - self.cost_history)
-            };
-            self.history_calls = self.history_calls.saturating_add(1);
-        }
+        self.record_cost(stats.scene_cut, stats.mean_cost);
         Ok(stats)
     }
 
-    /// Records the pyramid build, writing timestamp `end` after the last level.
-    fn record_pyramid(&self, cmd: vk::CommandBuffer, slot: usize, end: u32) {
+    fn record_synth_passes(
+        &self,
+        cmd: vk::CommandBuffer,
+        a: usize,
+        b: usize,
+        t: f32,
+        detailed_ts: bool,
+    ) {
+        let p = self.params;
+        // Prediction searches on B's grid and carries the field forward.
+        let extrap = t > 1.0;
+        let temporal = self.has_prev && p.temporal;
+        let prev_block = (BLOCK << p.me_finest) as f32;
+        for i in (0..self.fields.len()).rev() {
+            let level = p.me_finest + i as u32;
+            let field = self.fields[i];
+            let coarse = self.fields.get(i + 1).copied();
+            let use_sparse = p.sparse && i <= 1;
+            let pc = MePc {
+                level_size: [
+                    (self.width >> level).max(1) as f32,
+                    (self.height >> level).max(1) as f32,
+                ],
+                grid: [field.grid[0] as i32, field.grid[1] as i32],
+                coarse_grid: coarse.map_or([0, 0], |c| [c.grid[0] as i32, c.grid[1] as i32]),
+                prev_grid: if temporal {
+                    [self.prev.grid[0] as i32, self.prev.grid[1] as i32]
+                } else {
+                    [0, 0]
+                },
+                prev_block: [prev_block; 2],
+                lod: level as f32,
+                scale: (1u32 << level) as f32,
+                t: if extrap { 1.0 } else { t },
+                lambda: p.lambda,
+                temporal_lambda: if level >= TEMPORAL_COARSE_LEVEL {
+                    p.temporal_lambda
+                } else {
+                    p.lambda
+                },
+                // Coarse levels have little texture left, so a bias there
+                // would pin slow-looking motion to zero for good.
+                zero_bias: if i == 0 { p.zero_bias } else { 0.0 },
+                search: p.search,
+                subpel: if i == 0 { p.subpel as i32 } else { 0 },
+                sparse: i32::from(use_sparse),
+                steps: if i == 0 { p.steps } else { p.steps.min(2) },
+            };
+            let binds = [
+                Bind::Sampled(self.slots[a].pyramid),
+                Bind::Sampled(self.slots[b].pyramid),
+                Bind::Buffer(coarse.unwrap_or(self.prev).buf.buffer),
+                Bind::Buffer(self.prev.buf.buffer),
+                Bind::Buffer(field.buf.buffer),
+            ];
+            let idx = (usize::from(i == 0) << 2) | (usize::from(extrap) << 1) | usize::from(use_sparse);
+            let me_pipe = &self.me[idx];
+            self.dispatch(
+                cmd,
+                me_pipe,
+                &binds,
+                bytes(&pc),
+                [field.grid[0], field.grid[1]],
+            );
+            if detailed_ts && i == 0 {
+                self.timestamp(cmd, 1);
+                if !extrap {
+                    // No carry-forward stage: an empty interval, without the
+                    // barrier that stage would need.
+                    self.timestamp(cmd, 2);
+                }
+            }
+            self.compute_barrier(cmd);
+        }
+
+        let finest = self.fields[0];
+        if extrap {
+            let d = &self.owned.gpu.device;
+            // SAFETY: recording into our command buffer; the claims buffer is
+            // ours and has TRANSFER_DST usage.
+            unsafe { d.cmd_fill_buffer(cmd, self.claims.buffer, 0, vk::WHOLE_SIZE, 0) };
+            self.barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+            );
+            // Pick the coarsest motion field with >= 6 blocks (up to 32) so the
+            // median reliably estimates dominant camera motion across the frame.
+            let vcam_field = self
+                .fields
+                .iter()
+                .rev()
+                .find(|f| f.grid[0] * f.grid[1] >= 6)
+                .unwrap_or_else(|| self.fields.last().unwrap());
+            let coarse_count = (vcam_field.grid[0] * vcam_field.grid[1]).min(32) as i32;
+            let pc = SplatPc {
+                grid: [finest.grid[0] as i32, finest.grid[1] as i32],
+                block: prev_block,
+                dt: t - 1.0,
+                coarse_count,
+            };
+            let binds = [
+                Bind::Buffer(finest.buf.buffer),
+                Bind::Buffer(self.extrap_field.buffer),
+                Bind::Buffer(self.claims.buffer),
+                Bind::Buffer(vcam_field.buf.buffer),
+            ];
+            self.dispatch(
+                cmd,
+                &self.splat,
+                &binds,
+                bytes(&pc),
+                [(finest.grid[0] * finest.grid[1]).div_ceil(64), 1],
+            );
+            if detailed_ts {
+                self.timestamp(cmd, 2);
+            }
+            // cut.comp reads only `finest`, not `claims`, so it needs no
+            // barrier after splat; the barrier after cut orders both before
+            // synth.comp.
+        }
+
+        let pc = CutPc {
+            count: finest.grid[0] * finest.grid[1],
+            mean_limit: p.cut_mean,
+            bad_cost: p.cut_bad_cost,
+            bad_limit: p.cut_bad_fraction,
+            spike_limit: if self.history_calls >= HISTORY_MIN_CALLS {
+                (p.cut_spike * self.cost_history).max(p.cut_spike_min)
+            } else {
+                f32::MAX
+            },
+            hist_lod: HIST_LEVEL.min(p.levels - 1) as i32,
+            hist_cost: p.cut_hist_cost,
+            hist_spike: if self.history_calls >= HISTORY_MIN_CALLS {
+                p.cut_hist_spike * self.cost_history
+            } else {
+                0.0
+            },
+            hist_limit: p.cut_hist,
+        };
+        let binds = [
+            Bind::Buffer(finest.buf.buffer),
+            Bind::Buffer(self.verdict.buffer),
+            Bind::Sampled(self.slots[a].pyramid),
+            Bind::Sampled(self.slots[b].pyramid),
+        ];
+        self.dispatch(cmd, &self.cut, &binds, bytes(&pc), [1, 1]);
+        if detailed_ts {
+            self.timestamp(cmd, 3);
+        }
+        self.compute_barrier(cmd);
+
+        let pc = SynthPc {
+            size: [self.width as f32, self.height as f32],
+            grid: [finest.grid[0] as i32, finest.grid[1] as i32],
+            block: prev_block,
+            t,
+            sigma: p.sigma,
+            zero_prior: p.zero_prior,
+            smooth_prior: p.smooth_prior,
+            static_limit: p.static_limit,
+            static_texture: p.static_texture,
+            splat: i32::from(extrap),
+        };
+        let synth_field = if extrap {
+            self.extrap_field.buffer
+        } else {
+            finest.buf.buffer
+        };
+        let binds = [
+            Bind::Sampled(self.slots[a].pyramid),
+            Bind::Sampled(self.slots[a].chroma_view),
+            Bind::Sampled(self.slots[b].pyramid),
+            Bind::Sampled(self.slots[b].chroma_view),
+            Bind::Buffer(synth_field),
+            Bind::Buffer(self.verdict.buffer),
+            Bind::Storage(self.out_y_view),
+            Bind::Storage(self.out_uv_view),
+            Bind::Buffer(self.claims.buffer),
+        ];
+        self.dispatch(
+            cmd,
+            &self.synth[usize::from(extrap)],
+            &binds,
+            bytes(&pc),
+            [(self.width / 2).div_ceil(8), (self.height / 2).div_ceil(8)],
+        );
+        if detailed_ts {
+            self.timestamp(cmd, 4);
+        }
+    }
+
+    /// Records the pyramid build, optionally writing timestamp `end` after the
+    /// last level.
+    fn record_pyramid(&self, cmd: vk::CommandBuffer, slot: usize, end: Option<u32>) {
         let s = &self.slots[slot];
         for l in 1..self.params.levels {
             let pc = DownPc {
@@ -1384,7 +1725,9 @@ impl T1 {
                 ],
             );
             if l == self.params.levels - 1 {
-                self.timestamp(cmd, end);
+                if let Some(end) = end {
+                    self.timestamp(cmd, end);
+                }
             }
             self.compute_barrier(cmd);
         }
@@ -1432,8 +1775,9 @@ impl T1 {
     }
 
     fn begin(&mut self) -> Result<vk::CommandBuffer> {
+        self.wait_idle()?;
         let d = &self.owned.gpu.device;
-        // SAFETY: the command buffer is idle (every submit is waited for).
+        // SAFETY: the command buffer is idle (waited above).
         unsafe {
             d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(
@@ -1455,6 +1799,59 @@ impl T1 {
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
         Ok(self.cmd)
+    }
+
+    fn begin_fast(&mut self, with_timestamp: bool) -> Result<(vk::CommandBuffer, Option<f64>)> {
+        let prev_ms = self.wait_idle()?;
+        let d = &self.owned.gpu.device;
+        // SAFETY: the command buffer is idle (waited above).
+        unsafe {
+            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if with_timestamp && self.owned.queries != vk::QueryPool::null() {
+                d.cmd_reset_query_pool(self.cmd, self.owned.queries, 0, 2);
+            }
+        }
+        if with_timestamp {
+            self.timestamp(self.cmd, 0);
+        }
+        // Order against everything submitted earlier on the queue (including
+        // prior fragment reads of `out_y`/`out_uv` on a shared queue).
+        self.barrier(
+            self.cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::MEMORY_READ,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        );
+        Ok((self.cmd, prev_ms))
+    }
+
+    fn submit_async(&mut self, is_synth: bool) -> Result<()> {
+        let gpu = &self.owned.gpu;
+        let d = &gpu.device;
+        let cmds = [self.cmd];
+        // SAFETY: a fully recorded command buffer; the fence is unsignalled;
+        // the queue is locked while it is used.
+        unsafe {
+            d.end_command_buffer(self.cmd)?;
+            {
+                let _queue = gpu.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                d.queue_submit(
+                    gpu.queue,
+                    &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                    self.owned.fence,
+                )?;
+            }
+        }
+        self.in_flight = true;
+        self.pending_synth = is_synth;
+        self.last_submit = Some(Instant::now());
+        Ok(())
     }
 
     /// Submits the command buffer and waits; returns host milliseconds.

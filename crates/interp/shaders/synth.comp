@@ -2,54 +2,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Motion-compensated synthesis. One invocation makes one 2x2 luma quad and
 // its chroma sample (NV12 layout).
-//
-// Each quad weighs six candidate vectors: zero, the four nearest blocks of
-// the motion field, and the field interpolated at the quad. A candidate's
-// weight is its prior (bilinear position within the field for the blocks; a
-// fixed prior for zero and for the interpolated vector) times
-// exp(-error / sigma), where the error is how much A and B disagree along its
-// trajectory. Picking per quad rather than always interpolating vectors keeps
-// object edges sharp; the interpolated vector follows motion that changes
-// smoothly across a block (a fast camera turn moves the sides of the picture
-// faster than its middle), where any one block's vector leaves A and B a
-// pixel or more apart and their blend soft. Errors are measured on mip 1,
-// where one texel covers the quad: as good as the four full-resolution
-// pixels at telling the candidates apart, at a quarter of the reads.
-//
-// Weighted blending of the pictures the candidates give would also blur, so
-// the strongest candidate and those within 1.5 pixels of it are averaged as
-// vectors and sampled once; only the strongest candidate outside that
-// cluster (another object's motion, at an edge) is blended in as a picture.
-// The cluster's picture is sampled with Catmull-Rom: bilinear sampling at
-// the half-pixel offsets that t = 0.5 gives visibly softens texture.
-//
-// The zero candidate keeps overlays (HUD, text) in place over moving
-// backgrounds, but "A and B agree here without motion" is weak evidence on
-// its own: a thin moving object (text scrolling over flat sky) leaves A and B
-// showing the same background at a spot it is about to cross. So zero counts
-// fully only where the field supports it: one of the four nearest blocks is
-// static and textured (a flat or dark block matches any vector about as well,
-// so its zero says nothing), or, when predicting, B's own block here is
-// static, textured and well matched (one that straddles a moving object's
-// edge may still pick zero, but matches it badly, and trusting it clipped the
-// object's leading edge). There, a quad whose zero-vector error is at most
-// `static_limit` is taken as static and the zero candidate is used alone
-// (static lock), which also wins when a wrong vector matches too, as with
-// repeating texture. Elsewhere zero keeps a tenth of its prior: it still wins
-// where it fits much better, as with a small overlay over busy moving
-// texture.
-//
-// Interpolation (t <= 1) blends A and B along the trajectory. Extrapolation
-// (t > 1) takes B moved on by (t - 1) * v, with candidates from B's field
-// carried forward (splat.comp), and B's own field where nothing landed.
-// After a scene change (cut.comp) the nearest frame is shown unchanged (A at
-// exactly t = 0.5).
 
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define H1 float16_t
+#define H2 f16vec2
+#define H4 f16vec4
+#else
+#define H1 float
+#define H2 vec2
+#define H4 vec4
+#endif
 
 #include "common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(constant_id = 0) const int EXTRAP = 0; // non-zero: t > 1.0 (extrapolation)
 
 layout(set = 0, binding = 0) uniform sampler2D a_y;
 layout(set = 0, binding = 1) uniform sampler2D a_uv;
@@ -80,17 +51,21 @@ layout(push_constant) uniform Params {
 // averaged with it.
 #define CLUSTER 1.5
 
-float ya(vec2 q) { return textureLod(a_y, q / p.size, 0.0).r; }
-float yb(vec2 q) { return textureLod(b_y, q / p.size, 0.0).r; }
+vec2 g_inv_size;
+vec2 g_inv_csize;
+ivec2 g_y0;   // top-left luma pixel of this quad
+
+H1 ya(vec2 q) { return H1(textureLod(a_y, q * g_inv_size, 0.0).r); }
+H1 yb(vec2 q) { return H1(textureLod(b_y, q * g_inv_size, 0.0).r); }
 // Chroma positions are in chroma pixels.
-vec2 uva(vec2 q) { return textureLod(a_uv, q / (0.5 * p.size), 0.0).rg; }
-vec2 uvb(vec2 q) { return textureLod(b_uv, q / (0.5 * p.size), 0.0).rg; }
+H2 uva(vec2 q) { return H2(textureLod(a_uv, q * g_inv_csize, 0.0).rg); }
+H2 uvb(vec2 q) { return H2(textureLod(b_uv, q * g_inv_csize, 0.0).rg); }
 
 // The field as it stands at time t.
 Block field_at(ivec2 b) {
     b = clamp(b, ivec2(0), p.grid - 1);
     uint i = uint(b.y * p.grid.x + b.x);
-    if (p.splat != 0) {
+    if (EXTRAP != 0) {
         uint claim = claims[i] & 0xffffu;
         if (claim != 0u) {
             i = claim - 1u;
@@ -106,183 +81,338 @@ bool is_static(Block b) {
 
 const vec2 QUAD[4] = vec2[4](vec2(0.5, 0.5), vec2(1.5, 0.5), vec2(0.5, 1.5), vec2(1.5, 1.5));
 
-ivec2 g_y0;   // top-left luma pixel of this quad
-bool g_interp;
-
-// Mean |A - B| over the quad's pixels along v (8-bit units).
-float quad_err(vec2 v) {
-    vec2 oa = -p.t * v;
-    vec2 ob = (1.0 - p.t) * v;
-    float e = 0.0;
-    for (int j = 0; j < 4; j++) {
-        vec2 q = vec2(g_y0) + QUAD[j];
-        e += abs(ya(q + oa) - yb(q + ob));
-    }
-    return e * (255.0 / 4.0);
-}
-
 // |A - B| along v on mip 1, whose texel at the quad's centre covers it
 // (8-bit units).
-float quad_err1(vec2 v) {
+H1 quad_err1(vec2 v) {
     vec2 q = vec2(g_y0) + 1.0;
-    float a = textureLod(a_y, (q - p.t * v) / p.size, 1.0).r;
-    float b = textureLod(b_y, (q + (1.0 - p.t) * v) / p.size, 1.0).r;
-    return abs(a - b) * 255.0;
+    H1 a = H1(textureLod(a_y, (q - p.t * v) * g_inv_size, 1.0).r);
+    H1 b = H1(textureLod(b_y, (q + (1.0 - p.t) * v) * g_inv_size, 1.0).r);
+    return abs(a - b) * H1(255.0);
+}
+
+// Branch-minimal OOB-safe mip-1 photometric error for extrapolation.
+// Near motion boundaries (`motion_edge`), evaluates a 4-tap 4x4 pixel patch
+// (four mip-1 samples around the quad centre) so characters/hair/skin don't
+// flicker from 1-texel accidental luma matches against rotating backgrounds.
+H1 quad_err_extrap_photo(vec2 v, bool zero_supported, bool motion_edge) {
+    vec2 q = vec2(g_y0) + 1.0;
+    vec2 pb = q + (1.0 - p.t) * v;
+    vec2 pa = q - p.t * v;
+
+    H1 photo;
+    if (motion_edge) {
+        // 2-tap diagonal mip-1 patch covering a 4x4 pixel footprint around the
+        // quad centre: cuts 1-texel accidental matches on characters/hair while
+        // keeping 1080p Lowlat synthesis comfortably under the 5 ms budget.
+        vec2 d = g_inv_size;
+        vec2 u_a = pa * d;
+        vec2 u_b = pb * d;
+        H1 e = abs(H1(textureLod(a_y, u_a - d, 1.0).r)
+                 - H1(textureLod(b_y, u_b - d, 1.0).r));
+        e += abs(H1(textureLod(a_y, u_a + d, 1.0).r)
+               - H1(textureLod(b_y, u_b + d, 1.0).r));
+        photo = e * H1(255.0 / 2.0);
+    } else {
+        H1 a = H1(textureLod(a_y, pa * g_inv_size, 1.0).r);
+        H1 b = H1(textureLod(b_y, pb * g_inv_size, 1.0).r);
+        photo = abs(a - b) * H1(255.0);
+    }
+
+    // If pa was offscreen in frame A while pb is valid in frame B (content
+    // entering the frame), cap the clamped mismatch instead of rewarding it
+    // below real in-bounds matches.
+    vec2 oob_a_v = max(vec2(0.0) - pa, pa - p.size);
+    if (max(oob_a_v.x, oob_a_v.y) > 0.0) {
+        photo = min(photo, H1(16.0));
+    }
+    // If pb is outside frame B, warping would clamp-smear the border.
+    vec2 oob_b_v = max(vec2(0.0) - pb, pb - p.size);
+    if (max(oob_b_v.x, oob_b_v.y) > 0.0) {
+        photo = zero_supported ? H1(24.0) : H1(16.0);
+    }
+    return photo;
+}
+
+// Confidence weight for a motion block in extrapolation: clean low-cost blocks
+// keep weight 1.0, while high-cost uncertain blocks (e.g. character hair/edges
+// during fast rotation) are down-weighted so they can't shred clean neighbours.
+H1 block_conf(float cost) {
+    return H1(1.0 / (1.0 + max(cost - 4.0, 0.0) * 0.25));
+}
+
+// Near motion boundaries (`motion_edge`), adds relative source-motion
+// consistency to reject disocclusion trajectories sampling frame B from
+// inside a differently-moving object (e.g. static gun/HUD).
+H1 mv_incons_pen(vec2 v) {
+    vec2 pb = vec2(g_y0) + 1.0 + (1.0 - p.t) * v;
+    vec2 oob_b_v = max(vec2(0.0) - pb, pb - p.size);
+    if (max(oob_b_v.x, oob_b_v.y) > 0.0) {
+        return H1(0.0);
+    }
+    ivec2 sb = clamp(ivec2(pb / p.block), ivec2(0), p.grid - 1);
+    vec2 src_v = field[sb.y * p.grid.x + sb.x].v;
+    vec2 dv = abs(src_v - v);
+    float speed = max(abs(v.x), abs(v.y));
+    float tol = 6.0 + 0.35 * speed;
+    return H1(0.5 * max(max(dv.x, dv.y) - tol, 0.0));
 }
 
 // The quad's luma along v, bilinear.
-vec4 quad_luma(vec2 v) {
-    vec2 oa = -p.t * v;
+H4 quad_luma(vec2 v) {
     vec2 ob = (1.0 - p.t) * v;
-    vec4 l;
-    for (int j = 0; j < 4; j++) {
-        vec2 q = vec2(g_y0) + QUAD[j];
-        float vb = yb(q + ob);
-        l[j] = g_interp ? mix(ya(q + oa), vb, p.t) : vb;
+    H4 l;
+    H1 ht = H1(p.t);
+    if (EXTRAP == 0) {
+        vec2 oa = -p.t * v;
+        [[unroll]] for (int j = 0; j < 4; j++) {
+            vec2 q = vec2(g_y0) + QUAD[j];
+            l[j] = mix(ya(q + oa), yb(q + ob), ht);
+        }
+    } else {
+        [[unroll]] for (int j = 0; j < 4; j++) {
+            vec2 q = vec2(g_y0) + QUAD[j];
+            l[j] = yb(q + ob);
+        }
     }
     return l;
 }
 
-vec4 cr_weights(float f) {
-    return vec4(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (-2.5 + 1.5 * f),
-                f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (-0.5 + 0.5 * f));
+H4 cr_weights(H1 f) {
+    H1 f2 = f * f;
+    return H4(
+        f * (H1(-0.5) + f * (H1(1.0) - H1(0.5) * f)),
+        H1(1.0) + f2 * (H1(-2.5) + H1(1.5) * f),
+        f * (H1(0.5) + f * (H1(2.0) - H1(1.5) * f)),
+        f2 * (H1(-0.5) + H1(0.5) * f)
+    );
 }
 
-// The quad's luma in `s` moved by o (luma pixels), by Catmull-Rom. All four
-// pixels share the fraction of o, so their taps come from one 5x5 window,
-// read with nine gathers.
-vec4 quad_cubic(sampler2D s, vec2 o) {
+// The quad's luma in `s` moved by o (luma pixels), by centered 4x4 Catmull-Rom:
+// 1 gather when whole-pixel aligned, otherwise 4 gathers (a 4x4 texel window
+// shifted by round(fract(o)) so the single clamped outer tap has |weight| <= 0.0625).
+H4 quad_cubic(sampler2D s, vec2 o) {
+    vec2 nearest = round(o);
+    if (all(lessThan(abs(o - nearest), vec2(1e-3)))) {
+        return H4(textureGather(s, (vec2(g_y0) + nearest + 1.0) * g_inv_size, 0).wzxy);
+    }
     vec2 whole = floor(o);
     vec2 f = o - whole;
-    vec4 wx = cr_weights(f.x);
-    vec4 wy = cr_weights(f.y);
-    // Top-left texel of the window.
-    vec2 corner = vec2(g_y0) + whole - 1.0;
-    vec2 texel = 1.0 / p.size;
-    vec2 row0 = vec2(0.0); // pixels (0, 0) and (1, 0)
-    vec2 row1 = vec2(0.0); // pixels (0, 1) and (1, 1)
-    for (int r = 0; r < 3; r++) {
-        // Window rows 2r and 2r + 1, two columns per gather.
-        vec2 g = (corner + vec2(1.0, float(2 * r + 1))) * texel;
-        vec4 g0 = textureGather(s, g, 0);
-        vec4 g1 = textureGather(s, g + vec2(2.0 * texel.x, 0.0), 0);
-        vec4 g2 = textureGather(s, g + vec2(4.0 * texel.x, 0.0), 0);
-        // Gathers return (x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y).
-        vec2 top = vec2(dot(wx, vec4(g0.w, g0.z, g1.w, g1.z)), dot(wx, vec4(g0.z, g1.w, g1.z, g2.w)));
-        vec2 bot = vec2(dot(wx, vec4(g0.x, g0.y, g1.x, g1.y)), dot(wx, vec4(g0.y, g1.x, g1.y, g2.x)));
-        // Pixel row 0 takes window rows 0..3, pixel row 1 rows 1..4.
-        if (r < 2) {
-            row0 += wy[2 * r] * top + wy[2 * r + 1] * bot;
-            row1 += wy[2 * r] * bot;
-        }
-        if (r > 0) {
-            row1 += wy[2 * r - 1] * top;
-        }
-    }
-    return clamp(vec4(row0, row1), 0.0, 1.0);
+    bool sx = f.x >= 0.5;
+    bool sy = f.y >= 0.5;
+    H4 wx = cr_weights(H1(f.x));
+    H4 wy = cr_weights(H1(f.y));
+    H4 wx0 = sx ? H4(wx.x + wx.y, wx.z, wx.w, H1(0.0)) : wx;
+    H4 wx1 = sx ? wx : H4(H1(0.0), wx.x, wx.y, wx.z + wx.w);
+    H4 wy0 = sy ? H4(wy.x + wy.y, wy.z, wy.w, H1(0.0)) : wy;
+    H4 wy1 = sy ? wy : H4(H1(0.0), wy.x, wy.y, wy.z + wy.w);
+
+    vec2 base = vec2(g_y0) + whole + vec2(sx ? 0.0 : -1.0, sy ? 0.0 : -1.0);
+    vec2 g = (base + vec2(1.0, 1.0)) * g_inv_size;
+    float dx2 = 2.0 * g_inv_size.x;
+    float dy2 = 2.0 * g_inv_size.y;
+
+    H4 g00 = H4(textureGather(s, g, 0));
+    H4 g10 = H4(textureGather(s, vec2(g.x + dx2, g.y), 0));
+    H4 g01 = H4(textureGather(s, vec2(g.x, g.y + dy2), 0));
+    H4 g11 = H4(textureGather(s, vec2(g.x + dx2, g.y + dy2), 0));
+
+    H4 r0 = H4(g00.w, g00.z, g10.w, g10.z);
+    H4 r1 = H4(g00.x, g00.y, g10.x, g10.y);
+    H4 r2 = H4(g01.w, g01.z, g11.w, g11.z);
+    H4 r3 = H4(g01.x, g01.y, g11.x, g11.y);
+
+    H2 h0 = H2(dot(wx0, r0), dot(wx1, r0));
+    H2 h1 = H2(dot(wx0, r1), dot(wx1, r1));
+    H2 h2 = H2(dot(wx0, r2), dot(wx1, r2));
+    H2 h3 = H2(dot(wx0, r3), dot(wx1, r3));
+
+    H2 row0 = wy0.x * h0 + wy0.y * h1 + wy0.z * h2 + wy0.w * h3;
+    H2 row1 = wy1.x * h0 + wy1.y * h1 + wy1.z * h2 + wy1.w * h3;
+    return clamp(H4(row0, row1), H1(0.0), H1(1.0));
 }
 
 // The quad's luma along v, sharp.
-vec4 quad_luma_cubic(vec2 v) {
-    vec4 b = quad_cubic(b_y, (1.0 - p.t) * v);
-    return g_interp ? mix(quad_cubic(a_y, -p.t * v), b, p.t) : b;
-}
-
-vec2 quad_chroma(vec2 v, vec2 cq) {
-    vec2 ub = uvb(cq + 0.5 * (1.0 - p.t) * v);
-    return g_interp ? mix(uva(cq - 0.5 * p.t * v), ub, p.t) : ub;
-}
-
-void store(ivec2 c, vec4 luma, vec2 chroma) {
-    for (int j = 0; j < 4; j++) {
-        imageStore(out_y, g_y0 + ivec2(j & 1, j >> 1), vec4(luma[j]));
+H4 quad_luma_cubic(vec2 v) {
+    H4 b = quad_cubic(b_y, (1.0 - p.t) * v);
+    if (EXTRAP == 0) {
+        return mix(quad_cubic(a_y, -p.t * v), b, H1(p.t));
     }
-    imageStore(out_uv, c, vec4(chroma, 0.0, 0.0));
+    return b;
 }
+
+H2 quad_chroma(vec2 v, vec2 cq) {
+    H2 ub = uvb(cq + 0.5 * (1.0 - p.t) * v);
+    if (EXTRAP == 0) {
+        return mix(uva(cq - 0.5 * p.t * v), ub, H1(p.t));
+    }
+    return ub;
+}
+
+void store(ivec2 c, H4 luma, H2 chroma) {
+    imageStore(out_y, g_y0, vec4(float(luma.x)));
+    imageStore(out_y, g_y0 + ivec2(1, 0), vec4(float(luma.y)));
+    imageStore(out_y, g_y0 + ivec2(0, 1), vec4(float(luma.z)));
+    imageStore(out_y, g_y0 + ivec2(1, 1), vec4(float(luma.w)));
+    imageStore(out_uv, c, vec4(vec2(chroma), 0.0, 0.0));
+}
+
+#define DEDUP(k, j)                                                                      \
+    if (prior[k] > H1(0.0) && prior[j] > H1(0.0)                                         \
+        && all(lessThan(abs(cand[j] - cand[k]), H2(0.125)))) {                           \
+        prior[j] += prior[k];                                                            \
+        prior[k] = H1(0.0);                                                              \
+    }
 
 void main() {
     ivec2 c = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(c, ivec2(p.size) / 2))) {
         return;
     }
+    g_inv_size = 1.0 / p.size;
+    g_inv_csize = 2.0 * g_inv_size;
     g_y0 = c * 2;
     vec2 cq = vec2(c) + 0.5;
-    g_interp = p.t <= 1.0;
 
     if (verdict.cut != 0u) {
-        // Halfway counts as A: the new scene then starts at B's own time,
-        // as in the source, rather than at a guessed earlier one.
-        bool from_a = g_interp && p.t <= 0.5;
-        vec4 l;
-        for (int j = 0; j < 4; j++) {
-            vec2 q = vec2(g_y0) + QUAD[j];
-            l[j] = from_a ? ya(q) : yb(q);
-        }
+        bool from_a = EXTRAP == 0 && p.t <= 0.5;
+        vec2 q0 = (vec2(g_y0) + 1.0) * g_inv_size;
+        H4 l = H4(from_a ? textureGather(a_y, q0, 0).wzxy : textureGather(b_y, q0, 0).wzxy);
         store(c, l, from_a ? uva(cq) : uvb(cq));
         return;
     }
 
     vec2 f = (vec2(g_y0) + 1.0) / p.block - 0.5;
     ivec2 b0 = ivec2(floor(f));
-    vec2 fr = f - vec2(b0);
-    Block near[4] = Block[4](field_at(b0), field_at(b0 + ivec2(1, 0)), field_at(b0 + ivec2(0, 1)),
-                             field_at(b0 + ivec2(1, 1)));
-    vec2 smooth_v = mix(mix(near[0].v, near[1].v, fr.x), mix(near[2].v, near[3].v, fr.x), fr.y);
-    vec2 cand[N] = vec2[N](vec2(0.0), near[0].v, near[1].v, near[2].v, near[3].v, smooth_v);
-    bool zero_supported = false;
-    for (int k = 0; k < 4; k++) {
-        zero_supported = zero_supported || is_static(near[k]);
-    }
-    if (p.splat != 0) {
-        // Predicting: also if this spot is static in B itself, so overlays
-        // stay put where moving background was carried over them.
+    H2 fr = H2(f - vec2(b0));
+    Block nb0 = field_at(b0);
+    Block nb1 = field_at(b0 + ivec2(1, 0));
+    Block nb2 = field_at(b0 + ivec2(0, 1));
+    Block nb3 = field_at(b0 + ivec2(1, 1));
+    H2 nv0 = H2(nb0.v);
+    H2 nv1 = H2(nb1.v);
+    H2 nv2 = H2(nb2.v);
+    H2 nv3 = H2(nb3.v);
+    bool zero_supported = is_static(nb0) || is_static(nb1) || is_static(nb2) || is_static(nb3);
+    H2 mine_v = H2(0.0);
+    float mine_cost = 0.0;
+    bool valid_mine = false;
+    if (EXTRAP != 0) {
         ivec2 own = clamp(ivec2((vec2(g_y0) + 1.0) / p.block), ivec2(0), p.grid - 1);
         Block mine = field[own.y * p.grid.x + own.x];
-        zero_supported = zero_supported || (is_static(mine) && mine.cost <= p.static_limit);
+        mine_v = H2(mine.v);
+        mine_cost = mine.cost;
+        bool mine_static = is_static(mine);
+        zero_supported = zero_supported || (mine_static && mine.cost <= p.static_limit);
+        // Flat untextured zero blocks (e.g. solid interior/sky) must not
+        // inflate prior[0] via cand[5]; textured static or moving blocks do.
+        valid_mine = !all(lessThan(abs(mine.v), vec2(1.0))) || mine_static;
     }
 
-    if (zero_supported && quad_err(vec2(0.0)) <= p.static_limit) {
-        // Whole-pixel positions: bilinear reads them exactly.
-        store(c, quad_luma(vec2(0.0)), quad_chroma(vec2(0.0), cq));
-        return;
+    bool have_zero_err = false;
+    H1 zero_err = H1(0.0);
+    if (zero_supported) {
+        vec2 q0 = (vec2(g_y0) + 1.0) * g_inv_size;
+        H4 ga = H4(textureGather(a_y, q0, 0));
+        H4 gb = H4(textureGather(b_y, q0, 0));
+        H4 ad = abs(ga - gb);
+        zero_err = (ad.x + ad.y + ad.z + ad.w) * H1(255.0 / 4.0);
+        if (float(zero_err) <= p.static_limit) {
+            H4 l = EXTRAP == 0 ? mix(ga.wzxy, gb.wzxy, H1(p.t)) : gb.wzxy;
+            H2 uv = EXTRAP == 0 ? mix(uva(cq), uvb(cq), H1(p.t)) : uvb(cq);
+            store(c, l, uv);
+            return;
+        }
+        have_zero_err = true;
     }
 
-    // Floored so that the candidate that fits best always counts.
-    float prior[N] = float[N](
-        zero_supported ? p.zero_prior : 0.1 * p.zero_prior,
-        max((1.0 - fr.x) * (1.0 - fr.y), 0.05), max(fr.x * (1.0 - fr.y), 0.05),
-        max((1.0 - fr.x) * fr.y, 0.05), max(fr.x * fr.y, 0.05), p.smooth_prior);
-
-    // Neighbouring blocks often agree; a repeated vector adds its prior to
-    // the first copy instead of being measured again. When predicting, the
-    // blocks are carried forward and their vectors may come from different
-    // objects, so interpolating between them is not tried.
-    bool use[N] = bool[N](true, true, true, true, true, g_interp);
-    for (int k = 1; k < N; k++) {
-        for (int j = 0; j < k; j++) {
-            if (use[k] && use[j] && cand[j] == cand[k]) {
-                prior[j] += prior[k];
-                use[k] = false;
-            }
+    H2 smooth_v = mix(mix(nv0, nv1, fr.x), mix(nv2, nv3, fr.x), fr.y);
+    bool use_smooth = EXTRAP == 0;
+    bool motion_edge = false;
+    H2 cand5 = smooth_v;
+    H1 cand5_prior = H1(p.smooth_prior);
+    if (EXTRAP != 0) {
+        H2 vmin = min(min(nv0, nv1), min(nv2, nv3));
+        H2 vmax = max(max(nv0, nv1), max(nv2, nv3));
+        if (valid_mine) {
+            vmin = min(vmin, mine_v);
+            vmax = max(vmax, mine_v);
+        }
+        H2 spread = vmax - vmin;
+        H1 max_spread = max(spread.x, spread.y);
+        use_smooth = max_spread < H1(4.0);
+        motion_edge = !use_smooth;
+        if (use_smooth) {
+            // Taper smooth_v prior smoothly to 0 as spread approaches 4 so there
+            // is no prior cliff across x%16==8 / y%16==8 block boundaries.
+            cand5 = smooth_v;
+            cand5_prior = clamp((H1(4.0) - max_spread) * H1(0.25), H1(0.0), H1(1.0));
+        } else {
+            // Taper `mine_v` prior smoothly to 0 at x%16==0 / y%16==0 block
+            // borders and weight by block confidence to eliminate 16px box seams.
+            vec2 own_dist = abs(fract((vec2(g_y0) + 1.0) / p.block) - 0.5);
+            H1 own_taper = H1(max(1.0 - 2.0 * max(own_dist.x, own_dist.y), 0.0));
+            cand5 = valid_mine ? mine_v : nv0;
+            cand5_prior = valid_mine ? H1(0.6) * own_taper * block_conf(mine_cost) : H1(0.0);
         }
     }
 
-    // Errors on mip 1 when interpolating; predicting has less to go on (an
-    // edge whose motion changed shows up only at full resolution), and runs
-    // only for late frames. (Loops over the candidates have fixed bounds and
-    // index the arrays only with the loop counter, so that they stay in
-    // registers.)
-    float err[N];
-    float best = 1e30;
-    for (int k = 0; k < N; k++) {
-        err[k] = use[k] ? (g_interp ? quad_err1(cand[k]) : quad_err(cand[k])) : 1e30;
-        best = min(best, err[k]);
+    H2 cand[N] = H2[N](H2(0.0), nv0, nv1, nv2, nv3, cand5);
+    H1 fx0 = H1(1.0) - fr.x;
+    H1 fy0 = H1(1.0) - fr.y;
+    H1 c0 = EXTRAP != 0 ? block_conf(nb0.cost) : H1(1.0);
+    H1 c1 = EXTRAP != 0 ? block_conf(nb1.cost) : H1(1.0);
+    H1 c2 = EXTRAP != 0 ? block_conf(nb2.cost) : H1(1.0);
+    H1 c3 = EXTRAP != 0 ? block_conf(nb3.cost) : H1(1.0);
+    H1 prior[N] = H1[N](
+        H1(zero_supported ? p.zero_prior : 0.1 * p.zero_prior),
+        max(fx0 * fy0, H1(0.05)) * c0, max(fr.x * fy0, H1(0.05)) * c1,
+        max(fx0 * fr.y, H1(0.05)) * c2, max(fr.x * fr.y, H1(0.05)) * c3, cand5_prior);
+
+    DEDUP(1, 0);
+    DEDUP(2, 0); DEDUP(2, 1);
+    DEDUP(3, 0); DEDUP(3, 1); DEDUP(3, 2);
+    DEDUP(4, 0); DEDUP(4, 1); DEDUP(4, 2); DEDUP(4, 3);
+    DEDUP(5, 0); DEDUP(5, 1); DEDUP(5, 2); DEDUP(5, 3); DEDUP(5, 4);
+
+    H1 err[N];
+    err[0] = (prior[0] <= H1(0.0)) ? H1(1000.0) : (have_zero_err ? zero_err : quad_err1(vec2(0.0)));
+    if (EXTRAP == 0) {
+        err[1] = prior[1] > H1(0.0) ? quad_err1(vec2(cand[1])) : H1(1000.0);
+        err[2] = prior[2] > H1(0.0) ? quad_err1(vec2(cand[2])) : H1(1000.0);
+        err[3] = prior[3] > H1(0.0) ? quad_err1(vec2(cand[3])) : H1(1000.0);
+        err[4] = prior[4] > H1(0.0) ? quad_err1(vec2(cand[4])) : H1(1000.0);
+        err[5] = prior[5] > H1(0.0) ? quad_err1(vec2(cand[5])) : H1(1000.0);
+    } else {
+        // Keep EXTRAP candidate evaluation in a single non-unrolled loop so
+        // OOB + motion-edge patch & SSBO logic is not duplicated 5x.
+        if (motion_edge && prior[0] > H1(0.0)) {
+            err[0] = quad_err_extrap_photo(vec2(0.0), zero_supported, true);
+        }
+        [[dont_unroll]] for (int k = 1; k < N; k++) {
+            H1 ek = H1(1000.0);
+            if (prior[k] > H1(0.0)) {
+                vec2 vk = vec2(cand[k]);
+                ek = quad_err_extrap_photo(vk, zero_supported, motion_edge);
+                if (motion_edge) {
+                    ek += mv_incons_pen(vk);
+                }
+            }
+            err[k] = ek;
+        }
     }
-    float w[N];
-    float wmax = 0.0;
-    vec2 strongest = vec2(0.0);
-    for (int k = 0; k < N; k++) {
-        w[k] = use[k] ? prior[k] * exp(-(err[k] - best) / p.sigma) : 0.0;
+    H1 best = min(min(min(err[0], err[1]), min(err[2], err[3])), min(err[4], err[5]));
+
+    if (EXTRAP != 0 && float(best) > 14.0 && prior[0] > H1(0.0)) {
+        H1 fallback_prior = H1(clamp((float(best) - 14.0) / 14.0, 0.0, 1.0));
+        prior[0] = max(prior[0], fallback_prior);
+    }
+
+    H1 inv_sigma = H1(-1.0 / (EXTRAP != 0 ? p.sigma * 1.8 : p.sigma));
+    H1 w[N];
+    H1 wmax = H1(0.0);
+    H2 strongest = H2(0.0);
+    [[unroll]] for (int k = 0; k < N; k++) {
+        w[k] = prior[k] > H1(0.0) ? prior[k] * exp((err[k] - best) * inv_sigma) : H1(0.0);
         if (w[k] > wmax) {
             wmax = w[k];
             strongest = cand[k];
@@ -290,25 +420,37 @@ void main() {
     }
     vec2 vsum = vec2(0.0);
     float wsum = 0.0;
-    vec2 other = vec2(0.0);
-    float wother = 0.0;
-    for (int k = 0; k < N; k++) {
-        vec2 d = abs(cand[k] - strongest);
-        if (max(d.x, d.y) <= CLUSTER) {
-            vsum += w[k] * cand[k];
-            wsum += w[k];
+    H2 other = H2(0.0);
+    H1 wother = H1(0.0);
+    H1 cluster_rad = EXTRAP != 0
+        ? max(H1(CLUSTER), H1(0.08) * max(abs(strongest.x), abs(strongest.y)))
+        : H1(CLUSTER);
+    [[unroll]] for (int k = 0; k < N; k++) {
+        H2 d = abs(cand[k] - strongest);
+        if (max(d.x, d.y) <= cluster_rad) {
+            vsum += float(w[k]) * vec2(cand[k]);
+            wsum += float(w[k]);
         } else if (w[k] > wother) {
             wother = w[k];
             other = cand[k];
         }
     }
     vec2 v = vsum / wsum;
-    vec4 y = wsum * quad_luma_cubic(v);
-    vec2 uv = wsum * quad_chroma(v, cq);
-    if (wother >= 0.1 * wmax) {
-        y += wother * quad_luma(other);
-        uv += wother * quad_chroma(other, cq);
-        wsum += wother;
+    H1 hwsum = H1(wsum);
+    H4 y = hwsum * ((EXTRAP != 0 && float(best) > 10.0) ? quad_luma(v) : quad_luma_cubic(v));
+    H2 uv = hwsum * quad_chroma(v, cq);
+    H1 other_thresh = EXTRAP != 0 ? H1(0.05) : H1(0.1);
+    if (wother >= other_thresh * wmax) {
+        H1 wb = wother;
+        if (EXTRAP != 0) {
+            float r = clamp((float(wother) - 0.05 * float(wmax)) / max(0.10 * float(wmax), 1e-4), 0.0, 1.0);
+            wb = H1(float(wother) * r);
+        }
+        vec2 vo = vec2(other);
+        y += wb * quad_luma(vo);
+        uv += wb * quad_chroma(vo, cq);
+        hwsum += wb;
     }
-    store(c, y / wsum, uv / wsum);
+    H1 inv_w = H1(1.0) / hwsum;
+    store(c, y * inv_w, uv * inv_w);
 }

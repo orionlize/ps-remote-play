@@ -19,15 +19,26 @@ fn main() {
             &dir,
             &dir.join(format!("{name}.comp")),
             &out.join(format!("{name}.spv")),
+            "vulkan1.1",
+            &[],
         );
     }
+    // Native FP16 variant of synth.comp for Vulkan 1.2 GPUs with shaderFloat16.
+    compile(
+        &dir,
+        &dir.join("synth.comp"),
+        &out.join("synth_f16.spv"),
+        "vulkan1.2",
+        &["-DUSE_FP16=1"],
+    );
 }
 
-fn compile(include: &Path, src: &Path, dst: &Path) {
+fn compile(include: &Path, src: &Path, dst: &Path, target_env: &str, defines: &[&str]) {
     let mut include_arg = std::ffi::OsString::from("-I");
     include_arg.push(include);
     let glslc = Command::new("glslc")
-        .args(["--target-env=vulkan1.1", "-O", "-Werror"])
+        .args([format!("--target-env={target_env}"), "-O".into(), "-Werror".into()])
+        .args(defines)
         .arg(&include_arg)
         .arg(src)
         .arg("-o")
@@ -40,7 +51,8 @@ fn compile(include: &Path, src: &Path, dst: &Path) {
         Err(e) => panic!("running glslc: {e}"),
     }
     let glslang = Command::new("glslangValidator")
-        .args(["-V", "--target-env", "vulkan1.1"])
+        .args(["-V", "--target-env", target_env])
+        .args(defines)
         .arg(&include_arg)
         .arg(src)
         .arg("-o")

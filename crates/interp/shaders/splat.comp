@@ -1,15 +1,8 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
-// Extrapolation: carries the motion field of frame B forward to time t > 1.
-//
-// For prediction the search runs on B's grid (t = 1), where it matches what
-// B actually shows. Matching on the grid of the predicted frame instead lets
-// a trajectory through empty background in both A and B "explain" a spot
-// that a moving object is about to cover, and the object vanishes. Here each
-// block of B is moved by (t - 1) v and claims the blocks of the target grid
-// it overlaps; where several land, the faster one wins (what moves more is
-// usually in front). Target blocks nobody lands on (uncovered background)
-// stay empty, and synth.comp falls back to B's own field there.
+// Extrapolation: cleans isolated spatial outliers from B's motion field,
+// writes the cleaned A->B field for synth.comp, and carries frame B's motion
+// forward to time t > 1 with tight overlap bounds.
 
 #extension GL_GOOGLE_include_directive : require
 
@@ -18,30 +11,158 @@
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Field { Block field[]; };
-// Per target block: speed in the top 16 bits, source block + 1 below; 0 is
+layout(set = 0, binding = 1, std430) writeonly buffer CleanField { Block clean[]; };
+// Per target block: priority in the top 16 bits, source block + 1 below; 0 is
 // empty. Cleared before this pass.
-layout(set = 0, binding = 1, std430) buffer Claims { uint claims[]; };
+layout(set = 0, binding = 2, std430) buffer Claims { uint claims[]; };
+// Coarsest motion field (typically 6-16 blocks) used to estimate dominant
+// camera motion `v_cam` so foreground objects win priority over rotating
+// backgrounds even when the background moves faster than the character.
+layout(set = 0, binding = 3, std430) readonly buffer CoarseField { Block coarse[]; };
 
 layout(push_constant) uniform Params {
-    ivec2 grid;  // blocks, the same on both grids
-    float block; // full-resolution pixels per block
-    float dt;    // t - 1
+    ivec2 grid;       // blocks, the same on both grids
+    float block;      // full-resolution pixels per block
+    float dt;         // t - 1
+    int coarse_count; // blocks in coarse[] (clamped to <= 32)
 } p;
 
+shared vec2 s_cv[32];
+shared float s_dist[32];
+shared vec2 s_vcam;
+
+Block field_blk(ivec2 b) {
+    b = clamp(b, ivec2(0), p.grid - 1);
+    return field[b.y * p.grid.x + b.x];
+}
+
+vec2 field_v(ivec2 b) {
+    return field_blk(b).v;
+}
+
+// Average of the middle two values of four (robust 4-neighbour median).
+float median4(float a, float b, float c, float d) {
+    float lo = min(min(a, b), min(c, d));
+    float hi = max(max(a, b), max(c, d));
+    return 0.5 * (a + b + c + d - lo - hi);
+}
+
 void main() {
+    // Parallel 2D geometric L1 median over the coarsest motion field (<= 32
+    // blocks, subgroup-size independent, zero local array spills).
+    uint lid = gl_LocalInvocationID.x;
+    int n = min(p.coarse_count, 32);
+    if (int(lid) < n) {
+        s_cv[lid] = coarse[lid].v;
+    }
+    barrier();
+    if (int(lid) < n) {
+        vec2 vi = s_cv[lid];
+        float d = 0.0;
+        for (int j = 0; j < n; j++) {
+            d += length(vi - s_cv[j]);
+        }
+        s_dist[lid] = d;
+    }
+    barrier();
+    if (lid == 0u) {
+        vec2 cam = vec2(0.0);
+        if (n > 0) {
+            float best = s_dist[0];
+            cam = s_cv[0];
+            for (int j = 1; j < n; j++) {
+                if (s_dist[j] < best) {
+                    best = s_dist[j];
+                    cam = s_cv[j];
+                }
+            }
+        }
+        s_vcam = cam;
+    }
+    barrier();
+
     uint i = gl_GlobalInvocationID.x;
     if (i >= uint(p.grid.x * p.grid.y)) {
         return;
     }
-    vec2 v = field[i].v;
+    Block blk = field[i];
     ivec2 b = ivec2(int(i) % p.grid.x, int(i) / p.grid.x);
-    // Where the block's corner lands, in blocks; it overlaps up to four.
+
+    // Spatial outlier & high-cost garbage cluster cleanup:
+    // 1) Isolated rogue jump vs 4-neighbours -> replace with 4-neighbour median.
+    // 2) High-cost block (cost > 8, e.g. character hair/edge during fast camera
+    //    orbit) that disagrees with clean neighbours -> snap to the lowest-cost
+    //    neighbour in 3x3 (or stride-2 ring for 2-block clusters), keeping a
+    //    real A->B velocity instead of smearing or splatting rogue vectors.
+    vec2 v = blk.v;
+    float cost = blk.cost;
+    Block bl = field_blk(b + ivec2(-1, 0));
+    Block br = field_blk(b + ivec2(1, 0));
+    Block bu = field_blk(b + ivec2(0, -1));
+    Block bd = field_blk(b + ivec2(0, 1));
+    vec2 v_med = vec2(median4(bl.v.x, br.v.x, bu.v.x, bd.v.x),
+                      median4(bl.v.y, br.v.y, bu.v.y, bd.v.y));
+    float d_nb = min(min(length(v - bl.v), length(v - br.v)),
+                     min(length(v - bu.v), length(v - bd.v)));
+    if (d_nb > 10.0 + 0.25 * length(v_med)) {
+        v = v_med;
+        cost = min(cost, 12.0);
+    } else if (cost > 8.0) {
+        Block best_nb = bl;
+        if (br.cost < best_nb.cost) best_nb = br;
+        if (bu.cost < best_nb.cost) best_nb = bu;
+        if (bd.cost < best_nb.cost) best_nb = bd;
+        Block d0 = field_blk(b + ivec2(-1, -1));
+        Block d1 = field_blk(b + ivec2(1, -1));
+        Block d2 = field_blk(b + ivec2(-1, 1));
+        Block d3 = field_blk(b + ivec2(1, 1));
+        if (d0.cost < best_nb.cost) best_nb = d0;
+        if (d1.cost < best_nb.cost) best_nb = d1;
+        if (d2.cost < best_nb.cost) best_nb = d2;
+        if (d3.cost < best_nb.cost) best_nb = d3;
+        if (best_nb.cost >= 6.0 && cost > 12.0) {
+            Block r0 = field_blk(b + ivec2(-2, 0));
+            Block r1 = field_blk(b + ivec2(2, 0));
+            Block r2 = field_blk(b + ivec2(0, -2));
+            Block r3 = field_blk(b + ivec2(0, 2));
+            if (r0.cost < best_nb.cost) best_nb = r0;
+            if (r1.cost < best_nb.cost) best_nb = r1;
+            if (r2.cost < best_nb.cost) best_nb = r2;
+            if (r3.cost < best_nb.cost) best_nb = r3;
+        }
+        if (best_nb.cost < 6.0 && best_nb.cost < cost * 0.55 && length(v - best_nb.v) > 6.0) {
+            v = best_nb.v;
+        }
+    }
+
+    clean[i] = Block(v, cost, blk.texture);
+
+    // Forward splat onto target grid weighted by (wx * wy)^2 and motion
+    // relative to the dominant camera velocity `s_vcam`:
+    // - Still camera (v_cam ~ 0): moving foreground wins over static background.
+    // - Fast rotating camera (v_cam large): a slow/centered character, gun, or
+    //   HUD has large |v - v_cam| and wins over the fast rotating background.
+    // - High-cost blocks (cost > 14) are demoted to hole-fill priority 1 so
+    //   uncertain character/disocclusion edges never overwrite clean neighbours.
     vec2 corner = vec2(b) + p.dt * v / p.block;
     ivec2 d0 = ivec2(floor(corner));
-    uint claim = (min(uint(length(v) * 4.0), 0xffffu) << 16) | (i + 1u);
+    vec2 fr = corner - vec2(d0);
+    bool good_cost = cost <= 14.0;
+    float bad_pen = max(cost - 5.0, 0.0) * 14.0;
+    bool flat_static = all(lessThan(abs(v), vec2(1.0))) && blk.texture < 8.0;
+    float rel_speed = length(v - s_vcam);
+    float fg_score = flat_static ? 1.0 : max(rel_speed * 8.0, 16.0);
+    float base_score = max(fg_score - bad_pen, 1.0);
     for (int j = 0; j < 4; j++) {
-        ivec2 d = d0 + ivec2(j & 1, j >> 1);
+        int ox = j & 1;
+        int oy = j >> 1;
+        float wx = (ox == 0) ? (1.0 - fr.x) : fr.x;
+        float wy = (oy == 0) ? (1.0 - fr.y) : fr.y;
+        ivec2 d = d0 + ivec2(ox, oy);
         if (all(greaterThanEqual(d, ivec2(0))) && all(lessThan(d, p.grid))) {
+            float area = wx * wy;
+            uint prio = good_cost ? uint(clamp(base_score * area * area, 1.0, 65535.0)) : 1u;
+            uint claim = (prio << 16) | (i + 1u);
             atomicMax(claims[d.y * p.grid.x + d.x], claim);
         }
     }

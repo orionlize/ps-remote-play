@@ -38,10 +38,11 @@ use wayland_protocols::wp::viewporter::client::{
 use super::hud::{self, Bitmap, Hud};
 use super::jitter::JitterBuffer;
 use super::native::{Matrix, Picture};
-use super::synth::{Clock, Maker, Out, Synth, Synthesis, T1Maker};
+use super::synth::{Clock, GpuPicture, Maker, Out, Synth, Synthesis, T1Maker};
 
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.spv"));
 const FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
+const NV12_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video_nv12.frag.spv"));
 const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud.frag.spv"));
 
 /// Raw pointers from GPUI's window. libwayland proxies may be used from any
@@ -197,8 +198,12 @@ impl Plane {
             let (src, stride) = pic.planes[i];
             dst.clear();
             dst.reserve(w * h);
-            for row in 0..h {
-                dst.extend_from_slice(&src[row * stride..row * stride + w]);
+            if stride == w {
+                dst.extend_from_slice(&src[..w * h]);
+            } else {
+                for row in 0..h {
+                    dst.extend_from_slice(&src[row * stride..row * stride + w]);
+                }
             }
         }
         let mut slot = lock(&self.slot);
@@ -520,12 +525,26 @@ struct HudTex {
     filled: bool,
 }
 
+/// What `Gpu::draw` should render as the video picture.
+enum DrawSource<'a> {
+    /// Redraw the last picture (e.g. after resize or HUD change).
+    Keep,
+    /// Upload planar I420 frame from host memory and draw it.
+    Cpu(&'a Frame),
+    /// Sample NV12 images already sitting on our shared Vulkan device (zero
+    /// readback / zero re-upload).
+    Gpu(GpuPicture),
+}
+
 struct Gpu {
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_fn: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     pdev: vk::PhysicalDevice,
+    queue_family: u32,
+    t1_capable: bool,
+    shader_float16: bool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     device: ash::Device,
     queue: vk::Queue,
@@ -536,12 +555,16 @@ struct Gpu {
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    nv12_set_layout: vk::DescriptorSetLayout,
+    nv12_layout: vk::PipelineLayout,
+    nv12_pipeline: vk::Pipeline,
     hud_set_layout: vk::DescriptorSetLayout,
     hud_layout: vk::PipelineLayout,
     hud_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
+    nv12_set: vk::DescriptorSet,
     hud_set: vk::DescriptorSet,
     cmd_pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
@@ -549,6 +572,11 @@ struct Gpu {
     acquired: vk::Semaphore,
     chain: Option<Chain>,
     planes: Option<Planes>,
+    /// The NV12 GPU picture currently bound to `nv12_set` (if any), and
+    /// whether the last picture shown came from `Gpu` rather than `Cpu`.
+    nv12_bound: Option<(vk::ImageView, vk::ImageView)>,
+    last_gpu: Option<GpuPicture>,
+    last_draw_used_t1: bool,
     hud: Option<HudTex>,
     /// A new HUD bitmap (Some(None): none) for the next draw to take.
     hud_pending: Option<Option<Bitmap>>,
@@ -558,21 +586,34 @@ impl Gpu {
     fn new(display: *mut c_void, child: *mut c_void) -> Result<Gpu> {
         // SAFETY: loading the system Vulkan loader.
         let entry = unsafe { ash::Entry::load()? };
-        let app = vk::ApplicationInfo::default()
-            .application_name(c"ps-streaming")
-            .api_version(vk::API_VERSION_1_1);
         let exts = [
             ash::khr::surface::NAME.as_ptr(),
             ash::khr::wayland_surface::NAME.as_ptr(),
         ];
-        // SAFETY: valid create info.
+        // Request Vulkan 1.2 so T1 can share this device (zero-readback),
+        // falling back to 1.1 on older loaders.
         let instance = unsafe {
-            entry.create_instance(
-                &vk::InstanceCreateInfo::default()
-                    .application_info(&app)
-                    .enabled_extension_names(&exts),
-                None,
-            )?
+            let app12 = vk::ApplicationInfo::default()
+                .application_name(c"ps-streaming")
+                .api_version(vk::API_VERSION_1_2);
+            entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default()
+                        .application_info(&app12)
+                        .enabled_extension_names(&exts),
+                    None,
+                )
+                .or_else(|_| {
+                    let app11 = vk::ApplicationInfo::default()
+                        .application_name(c"ps-streaming")
+                        .api_version(vk::API_VERSION_1_1);
+                    entry.create_instance(
+                        &vk::InstanceCreateInfo::default()
+                            .application_info(&app11)
+                            .enabled_extension_names(&exts),
+                        None,
+                    )
+                })?
         };
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
         let wayland_fn = ash::khr::wayland_surface::Instance::new(&entry, &instance);
@@ -601,7 +642,7 @@ impl Gpu {
                 if present && f.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
                     let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) };
                     log::info!("video on {}", name.to_string_lossy());
-                    chosen = Some((pdev, i as u32));
+                    chosen = Some((pdev, i as u32, f.queue_flags, props.api_version));
                     break;
                 }
             }
@@ -609,24 +650,53 @@ impl Gpu {
                 break;
             }
         }
-        let (pdev, family) = chosen.context("no GPU can show video in this window")?;
+        let (pdev, family, queue_flags, api_version) =
+            chosen.context("no GPU can show video in this window")?;
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
+
+        // Check if this device + queue can also run T1 compute shaders directly.
+        let is_vk12 = vk::api_version_major(api_version) > 1
+            || (vk::api_version_major(api_version) == 1 && vk::api_version_minor(api_version) >= 2);
+        let has_push = is_vk12
+            && queue_flags.contains(vk::QueueFlags::COMPUTE)
+            && unsafe { instance.enumerate_device_extension_properties(pdev) }
+                .map(|list| {
+                    list.iter()
+                        .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::push_descriptor::NAME))
+                })
+                .unwrap_or(false);
+        let mut vk12_feats = vk::PhysicalDeviceVulkan12Features::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12_feats);
+        let (t1_capable, shader_float16) = if has_push {
+            // SAFETY: Vulkan 1.2 device supports get_physical_device_features2.
+            unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
+            let ext_fmt = feats2.features.shader_storage_image_extended_formats != 0;
+            (ext_fmt, ext_fmt && vk12_feats.shader_float16 != 0)
+        } else {
+            (false, false)
+        };
 
         let priorities = [1.0];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
-        let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
-        // SAFETY: valid create info.
-        let device = unsafe {
-            instance.create_device(
-                pdev,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .enabled_extension_names(&dev_exts),
-                None,
-            )?
-        };
+        let mut dev_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if t1_capable {
+            dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
+        }
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_extended_formats(t1_capable);
+        let mut enabled_vk12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(shader_float16);
+        let mut dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&dev_exts)
+            .enabled_features(&enabled_features);
+        if t1_capable {
+            dev_info = dev_info.push_next(&mut enabled_vk12);
+        }
+        // SAFETY: valid create info with features checked above.
+        let device = unsafe { instance.create_device(pdev, &dev_info, None)? };
         let queue = unsafe { device.get_device_queue(family, 0) };
         let swap_fn = ash::khr::swapchain::Device::new(&instance, &device);
 
@@ -654,6 +724,9 @@ impl Gpu {
             surface_fn,
             surface,
             pdev,
+            queue_family: family,
+            t1_capable,
+            shader_float16,
             mem_props,
             device,
             queue,
@@ -664,12 +737,16 @@ impl Gpu {
             set_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            nv12_set_layout: vk::DescriptorSetLayout::null(),
+            nv12_layout: vk::PipelineLayout::null(),
+            nv12_pipeline: vk::Pipeline::null(),
             hud_set_layout: vk::DescriptorSetLayout::null(),
             hud_layout: vk::PipelineLayout::null(),
             hud_pipeline: vk::Pipeline::null(),
             sampler: vk::Sampler::null(),
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
+            nv12_set: vk::DescriptorSet::null(),
             hud_set: vk::DescriptorSet::null(),
             cmd_pool: vk::CommandPool::null(),
             cmd: vk::CommandBuffer::null(),
@@ -677,6 +754,9 @@ impl Gpu {
             acquired: vk::Semaphore::null(),
             chain: None,
             planes: None,
+            nv12_bound: None,
+            last_gpu: None,
+            last_draw_used_t1: false,
             hud: None,
             hud_pending: None,
         };
@@ -755,6 +835,26 @@ impl Gpu {
                     .push_constant_ranges(&push),
                 None,
             )?;
+            let nv12_bindings: Vec<_> = (0..2)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                })
+                .collect();
+            self.nv12_set_layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&nv12_bindings),
+                None,
+            )?;
+            let nv12_set_layouts = [self.nv12_set_layout];
+            self.nv12_layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&nv12_set_layouts)
+                    .push_constant_ranges(&push),
+                None,
+            )?;
             // The HUD: one texture, and how much of it the bitmap uses.
             let hud_binding = [vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -777,19 +877,19 @@ impl Gpu {
             )?;
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(4)];
+                .descriptor_count(6)];
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(2)
+                    .max_sets(3)
                     .pool_sizes(&sizes),
                 None,
             )?;
             let sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&[self.set_layout, self.hud_set_layout]),
+                    .set_layouts(&[self.set_layout, self.nv12_set_layout, self.hud_set_layout]),
             )?;
-            (self.set, self.hud_set) = (sets[0], sets[1]);
+            (self.set, self.nv12_set, self.hud_set) = (sets[0], sets[1], sets[2]);
 
             let module = |spv: &[u8]| -> Result<vk::ShaderModule> {
                 let code = ash::util::read_spv(&mut Cursor::new(spv))?;
@@ -797,16 +897,20 @@ impl Gpu {
             };
             let vs = module(VERT_SPV)?;
             let fs = module(FRAG_SPV)?;
+            let nv12_fs = module(NV12_FRAG_SPV)?;
             let hud_fs = module(HUD_FRAG_SPV)?;
             let video = self.triangle_pipeline(self.layout, vs, fs, false);
+            let nv12 = self.triangle_pipeline(self.nv12_layout, vs, nv12_fs, false);
             let hud = self.triangle_pipeline(self.hud_layout, vs, hud_fs, true);
-            for m in [vs, fs, hud_fs] {
+            for m in [vs, fs, nv12_fs, hud_fs] {
                 d.destroy_shader_module(m, None);
             }
             // Whatever was made, for destroy() on failure.
             self.pipeline = *video.as_ref().unwrap_or(&vk::Pipeline::null());
+            self.nv12_pipeline = *nv12.as_ref().unwrap_or(&vk::Pipeline::null());
             self.hud_pipeline = *hud.as_ref().unwrap_or(&vk::Pipeline::null());
             video?;
+            nv12?;
             hud?;
 
             self.cmd_pool = d.create_command_pool(
@@ -1005,14 +1109,14 @@ impl Gpu {
     }
 
     /// Points a descriptor set's bindings 0.. at these views.
-    fn bind_textures(&self, set: vk::DescriptorSet, views: &[vk::ImageView]) {
+    fn bind_textures(&self, set: vk::DescriptorSet, views: &[vk::ImageView], layout: vk::ImageLayout) {
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
             .iter()
             .map(|&v| {
                 [vk::DescriptorImageInfo::default()
                     .sampler(self.sampler)
                     .image_view(v)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]
+                    .image_layout(layout)]
             })
             .collect();
         let writes: Vec<_> = infos
@@ -1026,7 +1130,7 @@ impl Gpu {
                     .image_info(info)
             })
             .collect();
-        // SAFETY: the set is not in use (callers wait for the device).
+        // SAFETY: the set is not in use (callers wait for the fence/device).
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
     }
 
@@ -1169,7 +1273,7 @@ impl Gpu {
             }
         };
         let views: Vec<_> = tex.iter().map(|t| t.view).collect();
-        self.bind_textures(self.set, &views);
+        self.bind_textures(self.set, &views, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         self.planes = Some(Planes {
             width: frame.width,
             height: frame.height,
@@ -1205,7 +1309,7 @@ impl Gpu {
                 return Err(e);
             }
         };
-        self.bind_textures(self.hud_set, &[tex.view]);
+        self.bind_textures(self.hud_set, &[tex.view], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         self.hud = Some(HudTex {
             tex,
             staging,
@@ -1259,17 +1363,45 @@ impl Gpu {
         log::debug!("HUD fonts read in {:?}", started.elapsed());
         let mut hud_now: Option<Hud> = None;
         let mut repaint = false;
-        // T1 too: its device and pipelines, and its images when the size is
-        // known.
+        // T1 too: share our Vulkan device for zero-readback NV12 rendering when
+        // supported, falling back to a standalone device otherwise.
         let maker = match plane.synthesis {
             Synthesis::Off => None,
             mode => {
                 let started = Instant::now();
-                match T1Maker::new(plane.expect) {
+                let shared_gpu = if self.t1_capable && std::env::var_os("PS_VK_DEVICE").is_none() {
+                    // SAFETY: our Vulkan handles outlive `synth` (dropped below
+                    // before `gpu.destroy()`).
+                    unsafe {
+                        interp::Gpu::from_shared(
+                            self.instance.clone(),
+                            self.pdev,
+                            self.device.clone(),
+                            self.queue,
+                            self.queue_family,
+                            self.shader_float16,
+                        )
+                    }
+                    .ok()
+                } else {
+                    None
+                };
+                let made = match shared_gpu {
+                    Some(g) => {
+                        T1Maker::with_shared(g, plane.expect).or_else(|_| T1Maker::new(plane.expect))
+                    }
+                    None => T1Maker::new(plane.expect),
+                };
+                match made {
                     Ok(m) => {
                         log::info!(
-                            "frame synthesis: {mode:?}, T1 on {}, set up in {:?}",
+                            "frame synthesis: {mode:?}, T1 on {} ({}), set up in {:?}",
                             m.device(),
+                            if m.is_shared() {
+                                "zero-readback"
+                            } else {
+                                "host-copy"
+                            },
                             started.elapsed()
                         );
                         Some(m)
@@ -1307,27 +1439,46 @@ impl Gpu {
                 self.hud_pending = Some(hud_now.as_ref().map(|h| painter.paint(h, scale)));
                 redraw = true;
             }
+            if self.last_draw_used_t1 {
+                // Ensure the previous draw finished sampling T1's NV12 images
+                // before T1 compute shaders can overwrite them.
+                // SAFETY: `self.fence` is a live fence owned by this device.
+                unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
+                self.last_draw_used_t1 = false;
+            }
             // No size yet: nothing to show on.
             let out = next_picture(plane, &mut synth, self.chain.is_some());
             plane.set_synth_cost(synth.cost(plane));
             if self.chain.is_none() {
                 continue;
             }
-            let picture = match &out {
-                Out::Nothing => None,
-                Out::Real(f) => Some(f),
-                Out::Made => Some(synth.made()),
+            if synth.made_gpu().is_none() && self.last_gpu.is_some() {
+                // T1 stopped or resized out from under us: don't sample old views.
+                self.last_gpu = None;
+                self.nv12_bound = None;
+            }
+            let source = match &out {
+                Out::Nothing => DrawSource::Keep,
+                Out::Real(f) => match synth.kept_gpu(f.seq) {
+                    Some(gpu_pic) => DrawSource::Gpu(gpu_pic),
+                    None => DrawSource::Cpu(f),
+                },
+                Out::Made => match synth.made_gpu() {
+                    Some(gpu_pic) => DrawSource::Gpu(gpu_pic),
+                    None => DrawSource::Cpu(synth.made()),
+                },
             };
-            if picture.is_none() && !redraw {
+            let has_picture = !matches!(source, DrawSource::Keep);
+            if !has_picture && !redraw {
                 continue;
             }
-            match self.draw(picture)? {
+            match self.draw(source)? {
                 Drawn::Shown => {
                     redraw = false;
                     if matches!(out, Out::Made) {
                         plane.made.fetch_add(1, Ordering::Relaxed);
                     }
-                    if picture.is_some() && plane.presented.fetch_add(1, Ordering::Release) == 0 {
+                    if has_picture && plane.presented.fetch_add(1, Ordering::Release) == 0 {
                         let ext = self.chain.as_ref().map(|c| c.extent).unwrap_or_default();
                         log::info!(
                             "first picture on screen ({}x{}, {:?})",
@@ -1348,9 +1499,14 @@ impl Gpu {
                 plane.give_back(f);
             }
         }
+        // Finish and drop T1 before destroying the shared Vulkan device.
+        synth.finish_gpu();
+        let made = synth.counts;
+        drop(synth);
+        self.last_gpu = None;
+        self.nv12_bound = None;
         // SAFETY: wait before the caller destroys everything.
         unsafe { self.device.device_wait_idle()? };
-        let made = synth.counts;
         log::info!(
             "video: {} pictures shown ({} made: {} in between, {} predicted), {} replaced before they could be",
             plane.presented.load(Ordering::Relaxed),
@@ -1362,19 +1518,38 @@ impl Gpu {
         Ok(())
     }
 
-    fn draw(&mut self, frame: Option<&Frame>) -> Result<Drawn> {
+    fn draw(&mut self, source: DrawSource<'_>) -> Result<Drawn> {
         let d = self.device.clone();
         // SAFETY: one command buffer, guarded by the fence; all handles live.
         unsafe {
             d.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            if let Some(f) = frame
-                && self
-                    .planes
-                    .as_ref()
-                    .is_none_or(|p| p.width != f.width || p.height != f.height)
-            {
-                self.make_planes(f)?;
-            }
+            let cpu_frame = match source {
+                DrawSource::Keep => None,
+                DrawSource::Cpu(f) => {
+                    self.last_gpu = None;
+                    if self
+                        .planes
+                        .as_ref()
+                        .is_none_or(|p| p.width != f.width || p.height != f.height)
+                    {
+                        self.make_planes(f)?;
+                    }
+                    Some(f)
+                }
+                DrawSource::Gpu(pic) => {
+                    let pair = (pic.y_view, pic.uv_view);
+                    if self.nv12_bound != Some(pair) {
+                        self.bind_textures(
+                            self.nv12_set,
+                            &[pic.y_view, pic.uv_view],
+                            vk::ImageLayout::GENERAL,
+                        );
+                        self.nv12_bound = Some(pair);
+                    }
+                    self.last_gpu = Some(pic);
+                    None
+                }
+            };
             self.take_hud_bitmap()?;
             let chain = self.chain.as_ref().unwrap();
             let index = match self.swap_fn.acquire_next_image(
@@ -1397,7 +1572,7 @@ impl Gpu {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            if let (Some(f), Some(p)) = (frame, self.planes.as_mut()) {
+            if let (Some(f), Some(p)) = (cpu_frame, self.planes.as_mut()) {
                 let mut offset = 0usize;
                 for src in [&f.y, &f.u, &f.v] {
                     std::ptr::copy_nonoverlapping(src.as_ptr(), p.staging.mapped.add(offset), src.len());
@@ -1503,7 +1678,43 @@ impl Gpu {
                     .clear_values(&clear),
                 vk::SubpassContents::INLINE,
             );
-            if let Some(p) = self.planes.as_ref().filter(|p| p.filled) {
+            if let Some(g) = self.last_gpu {
+                let (x, y, w, h) = fit(g.width, g.height, ext.width, ext.height);
+                d.cmd_set_viewport(
+                    cmd,
+                    0,
+                    &[vk::Viewport {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    cmd,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D::default(),
+                        extent: ext,
+                    }],
+                );
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.nv12_pipeline);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.nv12_layout,
+                    0,
+                    &[self.nv12_set],
+                    &[],
+                );
+                let m = yuv_to_rgb(g.matrix, g.full_range);
+                let bytes: Vec<u8> = m.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                d.cmd_push_constants(cmd, self.nv12_layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+                self.last_draw_used_t1 = true;
+            } else if let Some(p) = self.planes.as_ref().filter(|p| p.filled) {
                 let (x, y, w, h) = fit(p.width, p.height, ext.width, ext.height);
                 d.cmd_set_viewport(
                     cmd,
@@ -1538,6 +1749,7 @@ impl Gpu {
                 let bytes: Vec<u8> = m.iter().flat_map(|v| v.to_ne_bytes()).collect();
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
                 d.cmd_draw(cmd, 3, 1, 0, 0);
+                self.last_draw_used_t1 = false;
             }
             if let Some(h) = self.hud.as_ref().filter(|h| h.filled)
                 && let Some((x, y, w, hh)) = h.shown
@@ -1630,11 +1842,14 @@ impl Gpu {
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline(self.nv12_pipeline, None);
             d.destroy_pipeline(self.hud_pipeline, None);
             d.destroy_descriptor_pool(self.pool, None);
             d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_pipeline_layout(self.nv12_layout, None);
             d.destroy_pipeline_layout(self.hud_layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
+            d.destroy_descriptor_set_layout(self.nv12_set_layout, None);
             d.destroy_descriptor_set_layout(self.hud_set_layout, None);
             d.destroy_sampler(self.sampler, None);
             d.destroy_render_pass(self.render_pass, None);

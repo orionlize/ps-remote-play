@@ -38,7 +38,7 @@ fn native() {
 
 fn shaders() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for name in ["video.vert", "video.frag", "hud.frag"] {
+    for name in ["video.vert", "video.frag", "video_nv12.frag", "hud.frag"] {
         let src = Path::new("shaders").join(name);
         let dst = out.join(format!("{name}.spv"));
         let ok = Command::new("glslc")

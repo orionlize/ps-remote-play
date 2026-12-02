@@ -1,30 +1,6 @@
 #version 450
 // SPDX-License-Identifier: AGPL-3.0-only
 // Motion estimation on one pyramid level, one workgroup per 8x8 block.
-//
-// Vectors live on the grid of the frame being made (time t, with frame A at
-// 0 and B at 1). Candidate v claims that what is at q at time t was at
-// q - t*v in A and is at q + (1-t)*v in B; its cost is how much A and B
-// disagree along that trajectory. The same test serves interpolation
-// (0 < t < 1) and extrapolation (t > 1), and every output pixel gets a
-// vector, so there are no holes to fill.
-//
-// Candidates: the four nearest blocks of the next coarser level, the zero
-// vector and the previous call's field (temporal), or an exhaustive search
-// on the coarsest level; then a small diamond search around the best, and
-// optionally half, quarter and eighth level-pixel steps.
-//
-// Temporal candidates can pay a higher smoothness cost than the rest. A
-// wrong vector that matches dark to dark "through" the background, found
-// once (say where something swings into view), would otherwise be passed
-// on from call to call at the coarse levels, where straying far from the
-// predictor costs little.
-//
-// A workgroup of 32 invocations searches one 8x8 block, each invocation
-// taking two horizontally adjacent pixels, or with `sparse` set only one of
-// them, so that block costs come from a checkerboard of half the pixels.
-// (Texture units work on whole groups of invocations, so the saving needs
-// fewer instructions, not just fewer active invocations.)
 
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -36,6 +12,10 @@
 #define LANES (BLOCK * BLOCK / 2)
 
 layout(local_size_x = LANES) in;
+
+layout(constant_id = 0) const int SPARSE = 0; // non-zero: checkerboard of half the pixels
+layout(constant_id = 1) const int EXTRAP = 0; // non-zero: t == 1.0 (B sample is constant)
+layout(constant_id = 2) const int FINEST = 0; // non-zero: compute b_texture, zero_bias, subpel
 
 layout(set = 0, binding = 0) uniform sampler2D pyr_a;
 layout(set = 0, binding = 1) uniform sampler2D pyr_b;
@@ -57,14 +37,12 @@ layout(push_constant) uniform Params {
     float zero_bias;   // cost bonus of the zero vector
     int search;        // exhaustive search radius on the coarsest level, level pixels
     int subpel;        // sub-pixel steps, each half the last (3: an eighth of a level pixel)
-    int sparse;        // non-zero: costs from a checkerboard of the block's pixels
+    int sparse;        // kept in push constants for layout compatibility
     int steps;         // most whole-pixel diamond steps
 } p;
 
-shared vec4 partial[LANES];
+shared vec4 partial[8];
 
-// Workgroup-wide sum, the same in every invocation (so that all of them make
-// the same choices and stay in uniform control flow).
 vec4 block_sum(vec4 x) {
     vec4 s = subgroupBroadcastFirst(subgroupAdd(x));
     if (gl_NumSubgroups == 1u) {
@@ -82,72 +60,117 @@ vec4 block_sum(vec4 x) {
     return total;
 }
 
-float luma_a(vec2 q) {
-    return textureLod(pyr_a, q / p.level_size, p.lod).r;
+float luma_a_uv(vec2 uv) {
+    return textureLod(pyr_a, uv, p.lod).r;
 }
 
-float luma_b(vec2 q) {
-    return textureLod(pyr_b, q / p.level_size, p.lod).r;
+float luma_b_uv(vec2 uv) {
+    return textureLod(pyr_b, uv, p.lod).r;
 }
 
-// |A - B| along the trajectory through q (level pixels) for motion v
-// (full-resolution pixels).
-float trajectory_diff(vec2 q, vec2 v) {
-    vec2 vl = v / p.scale;
-    return abs(luma_a(q - p.t * vl) - luma_b(q + (1.0 - p.t) * vl));
-}
-
-vec2 g_q[2];     // this invocation's pixel centres, level pixels
-bool g_valid[2]; // inside the image and sampled
-float g_norm;    // 255 / sampled pixels in the block: turns sums into 8-bit means
-vec2 g_pred;     // predictor for the smoothness term
+vec2 g_inv_size;
+float g_inv_scale;
+vec2 g_scale_a;
+vec2 g_scale_b;
+vec2 g_uv[2];
+float g_b[2];
+bool g_valid[2];
+float g_norm;
+vec2 g_pred;
 vec2 g_best;
 float g_best_cost;
 float g_best_sad;
 
-// Scores four candidates and keeps the cheapest; `lambda` is the cost per
-// level pixel of their distance from the predictor.
-void try4(vec2 c0, vec2 c1, vec2 c2, vec2 c3, float lambda) {
-    vec4 d = vec4(0.0);
-    if (p.sparse != 0) {
-        // One pixel per invocation, so half the texture instructions.
-        if (g_valid[0]) {
-            d = vec4(trajectory_diff(g_q[0], c0), trajectory_diff(g_q[0], c1),
-                     trajectory_diff(g_q[0], c2), trajectory_diff(g_q[0], c3));
+float eval_cand(vec2 v) {
+    vec2 oa = v * g_scale_a;
+    if (EXTRAP != 0) {
+        if (SPARSE != 0) {
+            return g_valid[0] ? abs(luma_a_uv(g_uv[0] + oa) - g_b[0]) : 0.0;
+        } else {
+            float d = g_valid[0] ? abs(luma_a_uv(g_uv[0] + oa) - g_b[0]) : 0.0;
+            if (g_valid[1]) {
+                d += abs(luma_a_uv(g_uv[1] + oa) - g_b[1]);
+            }
+            return d;
         }
     } else {
-        for (int i = 0; i < 2; i++) {
-            if (g_valid[i]) {
-                d += vec4(trajectory_diff(g_q[i], c0), trajectory_diff(g_q[i], c1),
-                          trajectory_diff(g_q[i], c2), trajectory_diff(g_q[i], c3));
+        vec2 ob = v * g_scale_b;
+        if (SPARSE != 0) {
+            return g_valid[0] ? abs(luma_a_uv(g_uv[0] + oa) - luma_b_uv(g_uv[0] + ob)) : 0.0;
+        } else {
+            float d = g_valid[0] ? abs(luma_a_uv(g_uv[0] + oa) - luma_b_uv(g_uv[0] + ob)) : 0.0;
+            if (g_valid[1]) {
+                d += abs(luma_a_uv(g_uv[1] + oa) - luma_b_uv(g_uv[1] + ob));
             }
-        }
-    }
-    vec4 sad = block_sum(d) * g_norm;
-    vec2 c[4] = vec2[4](c0, c1, c2, c3);
-    for (int i = 0; i < 4; i++) {
-        // "Nothing moves here" is its own hypothesis, not a vector near the
-        // predictor: no smoothness term, so a static overlay is not dragged
-        // along with the background behind it (or to an alias of the motion
-        // when its texture repeats).
-        vec2 dv = abs(c[i] - g_pred) / p.scale;
-        float cost = c[i] == vec2(0.0) ? sad[i] - p.zero_bias : sad[i] + lambda * (dv.x + dv.y);
-        if (cost < g_best_cost) {
-            g_best_cost = cost;
-            g_best_sad = sad[i];
-            g_best = c[i];
+            return d;
         }
     }
 }
 
-// The four diamond neighbours of the current best, `step` level pixels away.
-// Returns whether one of them was better. Every invocation sees the same
-// sums, so the answer is uniform across the workgroup.
-bool refine(float step) {
-    float s = step * p.scale;
-    vec2 b = g_best;
-    try4(b + vec2(-s, 0.0), b + vec2(s, 0.0), b + vec2(0.0, -s), b + vec2(0.0, s), p.lambda);
-    return g_best != b;
+bool accept_cand(vec2 c, float sad, float lambda) {
+    float cost;
+    if (c == vec2(0.0)) {
+        cost = FINEST != 0 ? sad - p.zero_bias : sad;
+    } else {
+        vec2 dv = abs(c - g_pred) * g_inv_scale;
+        float dist = dv.x + dv.y;
+        // On refinement levels, cap smoothness penalty at 8 level-px (4 luma
+        // units) so flat walls stay coherent while foreground characters aren't
+        // crushed by a fast-rotating background coarse predictor.
+        if (p.coarse_grid.x > 0) {
+            dist = min(dist, 8.0);
+        }
+        cost = sad + lambda * dist;
+    }
+    if (cost < g_best_cost) {
+        g_best_cost = cost;
+        g_best_sad = sad;
+        g_best = c;
+        return true;
+    }
+    return false;
+}
+
+// Branchless 4-candidate evaluation: issues all texture fetches together for
+// maximum latency hiding.
+int try4_all(vec2 c0, vec2 c1, vec2 c2, vec2 c3, float lambda, out vec4 out_sad) {
+    vec4 d = vec4(eval_cand(c0), eval_cand(c1), eval_cand(c2), eval_cand(c3));
+    vec4 sad = block_sum(d) * g_norm;
+    out_sad = sad;
+    int won = -1;
+    if (accept_cand(c0, sad.x, lambda)) won = 0;
+    if (accept_cand(c1, sad.y, lambda)) won = 1;
+    if (accept_cand(c2, sad.z, lambda)) won = 2;
+    if (accept_cand(c3, sad.w, lambda)) won = 3;
+    return won;
+}
+
+int try4_masked_sad(
+    vec2 c0, bool m0, vec2 c1, bool m1, vec2 c2, bool m2, vec2 c3, bool m3,
+    float lambda, out vec4 out_sad
+) {
+    out_sad = vec4(0.0);
+    if (!(m0 || m1 || m2 || m3)) {
+        return -1;
+    }
+    vec4 d = vec4(0.0);
+    if (m0) d.x = eval_cand(c0);
+    if (m1) d.y = eval_cand(c1);
+    if (m2) d.z = eval_cand(c2);
+    if (m3) d.w = eval_cand(c3);
+    vec4 sad = block_sum(d) * g_norm;
+    out_sad = sad;
+    int won = -1;
+    if (m0 && accept_cand(c0, sad.x, lambda)) won = 0;
+    if (m1 && accept_cand(c1, sad.y, lambda)) won = 1;
+    if (m2 && accept_cand(c2, sad.z, lambda)) won = 2;
+    if (m3 && accept_cand(c3, sad.w, lambda)) won = 3;
+    return won;
+}
+
+int try4_masked(vec2 c0, bool m0, vec2 c1, bool m1, vec2 c2, bool m2, vec2 c3, bool m3, float lambda) {
+    vec4 unused_sad;
+    return try4_masked_sad(c0, m0, c1, m1, c2, m2, c3, m3, lambda, unused_sad);
 }
 
 vec2 coarse_v(ivec2 b) {
@@ -166,65 +189,225 @@ void main() {
     uint lane = gl_LocalInvocationIndex;
     int row = int(lane) / (BLOCK / 2);
     int col = int(lane) % (BLOCK / 2) * 2;
-    for (int i = 0; i < 2; i++) {
-        // Sparse: the checkerboard pixel of the pair comes first, alone.
-        int x = p.sparse != 0 ? (i + row) & 1 : i;
-        g_q[i] = vec2(corner + ivec2(col + x, row)) + 0.5;
-        g_valid[i] = (p.sparse == 0 || i == 0) && all(lessThan(g_q[i], p.level_size));
+
+    g_inv_size = 1.0 / p.level_size;
+    g_inv_scale = 1.0 / p.scale;
+    vec2 scale_uv = g_inv_scale * g_inv_size;
+    g_scale_a = -p.t * scale_uv;
+    g_scale_b = (1.0 - p.t) * scale_uv;
+
+    if (SPARSE != 0) {
+        int x = row & 1;
+        vec2 q0 = vec2(corner + ivec2(col + x, row)) + 0.5;
+        g_uv[0] = q0 * g_inv_size;
+        g_valid[0] = all(lessThan(q0, p.level_size));
+        g_valid[1] = false;
+    } else {
+        vec2 q0 = vec2(corner + ivec2(col, row)) + 0.5;
+        vec2 q1 = q0 + vec2(1.0, 0.0);
+        g_uv[0] = q0 * g_inv_size;
+        g_uv[1] = q1 * g_inv_size;
+        g_valid[0] = all(lessThan(q0, p.level_size));
+        g_valid[1] = all(lessThan(q1, p.level_size));
     }
-    // Texture of B here: mean |horizontal| + |vertical| luma step.
-    vec2 grad = vec2(0.0);
-    for (int i = 0; i < 2; i++) {
-        if (g_valid[i]) {
-            float c = luma_b(g_q[i]);
-            grad.x += abs(luma_b(g_q[i] + vec2(1.0, 0.0)) - c) + abs(luma_b(g_q[i] + vec2(0.0, 1.0)) - c);
-            grad.y += 1.0;
-        }
+
+    if (EXTRAP != 0) {
+        if (g_valid[0]) g_b[0] = luma_b_uv(g_uv[0]);
+        if (SPARSE == 0 && g_valid[1]) g_b[1] = luma_b_uv(g_uv[1]);
     }
-    vec4 sums = block_sum(vec4(grad, 0.0, 0.0));
-    g_norm = 255.0 / max(sums.y, 1.0);
-    float b_texture = sums.x * g_norm;
+
+    bool interior = (corner.x + BLOCK <= int(p.level_size.x)) && (corner.y + BLOCK <= int(p.level_size.y));
+    if (interior) {
+        g_norm = 255.0 / (SPARSE != 0 ? 32.0 : 64.0);
+    } else {
+        float cnt = float(g_valid[0]) + (SPARSE == 0 ? float(g_valid[1]) : 0.0);
+        g_norm = 255.0 / max(block_sum(vec4(cnt, 0.0, 0.0, 0.0)).x, 1.0);
+    }
 
     bool has_prev = p.prev_grid.x > 0;
     vec2 centre = (vec2(corner) + 0.5 * float(BLOCK)) * p.scale;
     float side = float(BLOCK) * p.scale;
     vec2 temporal = has_prev ? prev_v(centre) : vec2(0.0);
-    vec2 temporal_x = has_prev ? prev_v(centre + vec2(side, 0.0)) : vec2(0.0);
-    vec2 temporal_y = has_prev ? prev_v(centre + vec2(0.0, side)) : vec2(0.0);
+    // Coarse levels already propagate neighbour temporal vectors down into `coarse`;
+    // on FINEST skip the 2 extra SSBO reads and candidate passes.
+    vec2 temporal_x = (FINEST == 0 && has_prev) ? prev_v(centre + vec2(side, 0.0)) : vec2(0.0);
+    vec2 temporal_y = (FINEST == 0 && has_prev) ? prev_v(centre + vec2(0.0, side)) : vec2(0.0);
 
     g_best = vec2(0.0);
     g_best_cost = 1e30;
     g_best_sad = 0.0;
 
+    bool zero_tried = false;
+    bool skip_dup = p.temporal_lambda >= p.lambda;
+    vec2 p0 = vec2(1e30);
+    vec2 p1 = vec2(1e30);
+    vec2 p2 = vec2(1e30);
+    vec2 p3 = vec2(1e30);
+
     if (p.coarse_grid.x > 0) {
         ivec2 parent = b / 2;
         ivec2 away = ivec2((b.x & 1) == 1 ? 1 : -1, (b.y & 1) == 1 ? 1 : -1);
-        g_pred = coarse_v(parent);
-        try4(g_pred, coarse_v(parent + ivec2(away.x, 0)), coarse_v(parent + ivec2(0, away.y)),
-             coarse_v(parent + away), p.lambda);
+        p0 = coarse_v(parent);
+        p1 = coarse_v(parent + ivec2(away.x, 0));
+        p2 = coarse_v(parent + ivec2(0, away.y));
+        p3 = coarse_v(parent + away);
+        g_pred = p0;
+        bool m1 = (p1 != p0);
+        bool m2 = (p2 != p0) && (p2 != p1);
+        bool m3 = (p3 != p0) && (p3 != p1) && (p3 != p2);
+        try4_masked(p0, true, p1, m1, p2, m2, p3, m3, p.lambda);
+        zero_tried = (p0 == vec2(0.0)) || (p1 == vec2(0.0)) || (p2 == vec2(0.0)) || (p3 == vec2(0.0));
     } else {
         g_pred = temporal;
         int r = p.search;
         int w = 2 * r + 1;
         int n = w * w;
+        vec4 unused_sad;
         for (int i = 0; i < n; i += 4) {
             ivec4 j = min(ivec4(i, i + 1, i + 2, i + 3), ivec4(n - 1));
-            try4(vec2(j.x % w - r, j.x / w - r) * p.scale, vec2(j.y % w - r, j.y / w - r) * p.scale,
-                 vec2(j.z % w - r, j.z / w - r) * p.scale, vec2(j.w % w - r, j.w / w - r) * p.scale,
-                 p.lambda);
+            try4_all(
+                vec2(j.x % w - r, j.x / w - r) * p.scale,
+                vec2(j.y % w - r, j.y / w - r) * p.scale,
+                vec2(j.z % w - r, j.z / w - r) * p.scale,
+                vec2(j.w % w - r, j.w / w - r) * p.scale,
+                p.lambda, unused_sad
+            );
         }
+        zero_tried = true;
     }
-    try4(vec2(0.0), temporal, temporal_x, temporal_y, p.temporal_lambda);
 
-    for (int i = 0; i < p.steps; i++) {
-        if (!refine(1.0)) {
+    bool m0 = !zero_tried;
+    bool t1_in_p = skip_dup && (temporal == p0 || temporal == p1 || temporal == p2 || temporal == p3);
+    bool t2_in_p = skip_dup && (temporal_x == p0 || temporal_x == p1 || temporal_x == p2 || temporal_x == p3);
+    bool t3_in_p = skip_dup && (temporal_y == p0 || temporal_y == p1 || temporal_y == p2 || temporal_y == p3);
+    bool m1 = has_prev && temporal != vec2(0.0) && !t1_in_p;
+    bool m2 = FINEST == 0 && has_prev && temporal_x != vec2(0.0) && temporal_x != temporal && !t2_in_p;
+    bool m3 = FINEST == 0 && has_prev && temporal_y != vec2(0.0) && temporal_y != temporal && temporal_y != temporal_x && !t3_in_p;
+    try4_masked(vec2(0.0), m0, temporal, m1, temporal_x, m2, temporal_y, m3, p.temporal_lambda);
+
+    // On FINEST, any non-zero candidate has cost = sad + lambda*|dv| >= 0.
+    // If zero already achieved cost <= 0 (sad <= zero_bias), it is mathematically
+    // impossible for any diamond or subpixel candidate to beat it.
+    // On coarse levels, an exact low-SAD match (< 0.75) needs no diamond refinement.
+    bool done = (FINEST != 0) ? (g_best_cost <= 0.0) : (g_best_sad < 0.75);
+    int skip_dir = -1;
+    bool have_whole_cross = false;
+    vec4 whole_sad = vec4(0.0);
+    float whole_center_sad = g_best_sad;
+    float prev_center_sad = g_best_sad;
+    for (int i = 0; !done && i < p.steps; i++) {
+        float s = p.scale;
+        vec2 cur = g_best;
+        whole_center_sad = g_best_sad;
+        int dir;
+        if (skip_dir < 0) {
+            dir = try4_all(
+                cur + vec2(-s, 0.0), cur + vec2(s, 0.0),
+                cur + vec2(0.0, -s), cur + vec2(0.0, s),
+                p.lambda, whole_sad
+            );
+            if (dir < 0) {
+                have_whole_cross = true;
+            }
+        } else {
+            dir = try4_masked_sad(
+                cur + vec2(-s, 0.0), skip_dir != 0,
+                cur + vec2(s, 0.0),  skip_dir != 1,
+                cur + vec2(0.0, -s), skip_dir != 2,
+                cur + vec2(0.0, s),  skip_dir != 3,
+                p.lambda, whole_sad
+            );
+            if (dir < 0) {
+                // Fill the skipped reverse direction with the previous center's
+                // exact SAD so any converged diamond step gets the 1-batch
+                // parabolic subpixel jump instead of falling back to 8 tests.
+                if (skip_dir == 0) whole_sad.x = prev_center_sad;
+                else if (skip_dir == 1) whole_sad.y = prev_center_sad;
+                else if (skip_dir == 2) whole_sad.z = prev_center_sad;
+                else whole_sad.w = prev_center_sad;
+                have_whole_cross = true;
+            }
+        }
+        if (dir < 0) {
             break;
         }
+        prev_center_sad = whole_center_sad;
+        skip_dir = dir ^ 1;
     }
-    float step = 0.5;
-    for (int i = 0; i < p.subpel; i++) {
-        refine(step);
-        step *= 0.5;
+
+    if (!done && FINEST != 0 && p.subpel > 0) {
+        if (have_whole_cross && p.subpel <= 2) {
+            // Converged on the very first whole-pixel diamond: we already have
+            // all four (+/-1 level-px) neighbour SADs around g_best. Fit a
+            // separable parabola to jump straight to quarter-pixel precision
+            // in one candidate test instead of 8.
+            float dx_den = whole_sad.x + whole_sad.y - 2.0 * whole_center_sad;
+            float dy_den = whole_sad.z + whole_sad.w - 2.0 * whole_center_sad;
+            float fx = dx_den > 1e-3 ? clamp(0.5 * (whole_sad.x - whole_sad.y) / dx_den, -0.5, 0.5) : 0.0;
+            float fy = dy_den > 1e-3 ? clamp(0.5 * (whole_sad.z - whole_sad.w) / dy_den, -0.5, 0.5) : 0.0;
+            float q = float(1 << p.subpel);
+            vec2 off = vec2(round(fx * q), round(fy * q)) * (p.scale / q);
+            if (off != vec2(0.0)) {
+                try4_masked(
+                    g_best + off, true,
+                    vec2(0.0), false,
+                    vec2(0.0), false,
+                    vec2(0.0), false,
+                    p.lambda
+                );
+            }
+        } else {
+            float step = 0.5;
+            vec4 last_sad = vec4(0.0);
+            for (int i = 0; i < p.subpel; i++) {
+                float s = step * p.scale;
+                vec2 cur = g_best;
+                float center_sad = g_best_sad;
+                int dir = try4_all(
+                    cur + vec2(-s, 0.0), cur + vec2(s, 0.0),
+                    cur + vec2(0.0, -s), cur + vec2(0.0, s),
+                    p.lambda, last_sad
+                );
+                if (dir < 0 && i == p.subpel - 2) {
+                    float dx_den = last_sad.x + last_sad.y - 2.0 * center_sad;
+                    float dy_den = last_sad.z + last_sad.w - 2.0 * center_sad;
+                    float fx = dx_den > 1e-3 ? clamp(0.5 * (last_sad.x - last_sad.y) / dx_den, -0.5, 0.5) : 0.0;
+                    float fy = dy_den > 1e-3 ? clamp(0.5 * (last_sad.z - last_sad.w) / dy_den, -0.5, 0.5) : 0.0;
+                    vec2 cand = cur + vec2(round(fx * 2.0), round(fy * 2.0)) * (0.5 * s);
+                    if (cand != cur) {
+                        try4_masked(cand, true, vec2(0.0), false, vec2(0.0), false, vec2(0.0), false, p.lambda);
+                    }
+                    break;
+                }
+                step *= 0.5;
+            }
+        }
+    }
+
+    // b_texture is only ever consulted by synth.comp for static blocks
+    // (abs(v) < 1.0); skip its 3 texture fetches + reduction on moving blocks!
+    float b_texture = 0.0;
+    if (FINEST != 0 && all(lessThan(abs(g_best), vec2(1.0)))) {
+        float gx = 0.0;
+        if (SPARSE != 0) {
+            if (g_valid[0]) {
+                float c0 = EXTRAP != 0 ? g_b[0] : luma_b_uv(g_uv[0]);
+                gx = abs(luma_b_uv(g_uv[0] + vec2(g_inv_size.x, 0.0)) - c0)
+                   + abs(luma_b_uv(g_uv[0] + vec2(0.0, g_inv_size.y)) - c0);
+            }
+        } else {
+            float c0 = g_valid[0] ? (EXTRAP != 0 ? g_b[0] : luma_b_uv(g_uv[0])) : 0.0;
+            float c1 = g_valid[1] ? (EXTRAP != 0 ? g_b[1] : luma_b_uv(g_uv[1])) : 0.0;
+            if (g_valid[0]) {
+                float r0 = g_valid[1] ? c1 : luma_b_uv(g_uv[0] + vec2(g_inv_size.x, 0.0));
+                gx += abs(r0 - c0) + abs(luma_b_uv(g_uv[0] + vec2(0.0, g_inv_size.y)) - c0);
+            }
+            if (g_valid[1]) {
+                gx += abs(luma_b_uv(g_uv[1] + vec2(g_inv_size.x, 0.0)) - c1)
+                    + abs(luma_b_uv(g_uv[1] + vec2(0.0, g_inv_size.y)) - c1);
+            }
+        }
+        b_texture = block_sum(vec4(gx, 0.0, 0.0, 0.0)).x * g_norm;
     }
 
     if (gl_LocalInvocationIndex == 0u) {

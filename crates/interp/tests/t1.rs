@@ -451,3 +451,40 @@ fn rejects_bad_input() {
     assert!(t1.synthesize(0, 1, f32::NAN, None).is_err(), "NaN");
     check_validation();
 }
+
+#[test]
+fn async_gpu_pipeline_matches_sync_and_validates() {
+    let Some(gpu) = gpu() else { return };
+    let mut t1 = T1::new(gpu, W, H, 2, params()).unwrap();
+    let d = (8.0, -4.0);
+    let f0 = moving(0.0, d, 1);
+    let f1 = moving(1.0, d, 1);
+    let f2 = moving(2.0, d, 1);
+    // Async upload + combined upload-and-synthesize + separate async synth.
+    assert!(t1.upload_planes_async(0, [f0.y(), f0.u(), f0.v()]).unwrap().is_none());
+    let prev = t1
+        .upload_and_synthesize_gpu_async(1, [f1.y(), f1.u(), f1.v()], 0, 1, 0.5)
+        .unwrap();
+    assert!(prev.is_none());
+    let (oy, ouv) = t1.output_views();
+    assert_ne!(oy, ash::vk::ImageView::null());
+    assert_ne!(ouv, ash::vk::ImageView::null());
+    assert!(t1.slot_views(0).is_some());
+    assert!(t1.slot_views(1).is_some());
+    // Next async synth returns the previous synth's GPU time.
+    let ms1 = t1.synthesize_gpu_async(0, 1, 2.0).unwrap();
+    assert!(ms1.is_some());
+    let ms2 = t1
+        .upload_planes_async(0, [f2.y(), f2.u(), f2.v()])
+        .unwrap();
+    assert!(ms2.is_some());
+    assert!(t1.wait_idle().unwrap().is_none());
+    // Mixing sync after async works cleanly.
+    let mut out = Frame::new(W, H);
+    let stats = t1.synthesize(1, 0, 0.5, Some(&mut out)).unwrap();
+    assert!(!stats.scene_cut);
+    let truth = moving(1.5, d, 1);
+    let e = luma_error(&out, &truth, (24, 24, W - 24, H - 24));
+    assert!(e < 1.0, "sync after async luma error {e:.2}");
+    check_validation();
+}

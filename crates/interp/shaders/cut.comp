@@ -3,13 +3,11 @@
 // Scene-change test: if even the best vectors leave A and B far apart and
 // the two frames' brightness histograms differ, they show different scenes
 // (or a flash), and synth.comp shows the nearest frame instead of a blend of
-// the two. Fast camera turns cost as much as a cut, but keep most of the
-// histogram. Without the histogram the test needs the mean cost to be either
-// very high or high relative to the recent average (the host keeps that),
-// because the search finds passable matches between unrelated pictures in
-// grass, foliage and other busy texture.
+// the two.
 
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "common.glsl"
 
@@ -36,7 +34,7 @@ layout(push_constant) uniform Params {
 
 #define BINS 32
 
-shared vec2 sums[256];
+shared vec2 sg_sums[32];
 shared uint hist_a[BINS];
 shared uint hist_b[BINS];
 
@@ -54,7 +52,9 @@ void main() {
     ivec2 size = textureSize(pyr_a, p.hist_lod);
     uint pixels = uint(size.x * size.y);
     for (uint i = i0; i < pixels; i += 256u) {
-        ivec2 q = ivec2(int(i) % size.x, int(i) / size.x);
+        int y = int(i) / size.x;
+        int x = int(i) - y * size.x;
+        ivec2 q = ivec2(x, y);
         atomicAdd(hist_a[bin(texelFetch(pyr_a, q, p.hist_lod).r)], 1u);
         atomicAdd(hist_b[bin(texelFetch(pyr_b, q, p.hist_lod).r)], 1u);
     }
@@ -64,18 +64,19 @@ void main() {
         float c = field[i].cost;
         acc += vec2(c, c > p.bad_cost ? 1.0 : 0.0);
     }
-    sums[i0] = acc;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) {
-        if (i0 < s) {
-            sums[i0] += sums[i0 + s];
-        }
-        barrier();
+    vec2 sg = subgroupAdd(acc);
+    if (subgroupElect()) {
+        sg_sums[gl_SubgroupID] = sg;
     }
+    barrier();
     if (i0 == 0u) {
+        vec2 total = vec2(0.0);
+        for (uint s = 0u; s < gl_NumSubgroups; s++) {
+            total += sg_sums[s];
+        }
         float n = max(float(p.count), 1.0);
-        float mean = sums[0].x / n;
-        float bad = sums[0].y / n;
+        float mean = total.x / n;
+        float bad = total.y / n;
         uint diff = 0u;
         for (int k = 0; k < BINS; k++) {
             diff += uint(abs(int(hist_a[k]) - int(hist_b[k])));

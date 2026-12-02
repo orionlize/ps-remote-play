@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Frame synthesis on the picture's way to the screen (docs/requirements.md
-//! 6.6): which pictures to make and when. T1 (crates/interp) makes them, on
-//! a Vulkan device of its own, from and into host memory, where the
-//! software decoder's pictures are anyway.
+//! 6.6): which pictures to make and when. T1 (crates/interp) makes them on
+//! the video plane's shared Vulkan device (zero readback, sampling its NV12
+//! images directly) or, as a fallback, on a Vulkan device of its own through
+//! host memory.
 //!
 //! Positions count the console's pictures: picture n sits at n, the one
 //! halfway to n + 1 at n + 0.5. The jitter buffer says when each is due.
@@ -12,17 +13,17 @@
 //!   and n, up to two pictures past the newest one; then the picture stops
 //!   until the next one comes (FR-FI-02). If n + 1 comes after all, it
 //!   replaces its prediction.
-//! - Double (倍帧): when n comes due, n − 0.5 is made from n − 1 and n and
-//!   shown, and n goes out half a period later, plus what making took, so
-//!   the two go out evenly. That holds the picture back half a period. When
-//!   n is late, n − 0.5 and then n are predicted from the two before
-//!   (FR-FI-03), as in Conceal.
+//! - Double (倍帧): when n arrives in the jitter buffer before its due time,
+//!   n − 0.5 is pre-synthesized while waiting so it goes out right when n
+//!   comes due; otherwise n − 0.5 is made when n comes due. n goes out half a
+//!   period later (plus any leftover synthesis time not hidden by the jitter
+//!   buffer), so the two go out evenly. When n is late, n − 0.5 and then n
+//!   are predicted from the two before (FR-FI-03), as in Conceal.
 //! - Lowlat (低延迟倍帧, +0 ms): the console's pictures go out when due, as
-//!   in Conceal. When n + 0.5 is due and n + 1 already waits in the jitter
-//!   buffer, n + 0.5 is made between n and n + 1, as Double does; otherwise
-//!   it is predicted from n − 1 and n (t = 1.5). Nothing waits for a later
-//!   picture; predicting is worse than making in between (docs/m0.md,
-//!   "低延迟倍帧").
+//!   in Conceal. Half-frames (n + 0.5) have no grace delay and begin
+//!   synthesizing one work-time ahead of their beat so they land right on
+//!   n + 0.5: if n + 1 already waits in the jitter buffer they interpolate
+//!   between n and n + 1, otherwise they predict from n − 1 and n (t = 1.5).
 //!
 //! At a scene change T1 hands back the nearer of the two pictures instead
 //! of mixing them.
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use ash::vk;
 use interp::{Gpu, Params, T1};
 
 use super::native::Matrix;
@@ -65,16 +67,28 @@ impl Synthesis {
 const MAX_AHEAD: f64 = 2.0;
 /// Two pictures further apart than this make no pair to work from.
 const MAX_GAP: u64 = 3;
-/// How long past its time a picture may still come before it's predicted.
+/// How long past its time a missing real picture may still come before it's predicted.
 const GRACE: Duration = Duration::from_millis(2);
 /// What making a picture is taken to cost until it has been measured.
-const FIRST_GUESS: Duration = Duration::from_millis(5);
+const FIRST_GUESS: Duration = Duration::from_millis(4);
 /// GPU time per made picture (moving average, ms) over which T1 drops to
 /// its cheaper search for good: 30% of a frame on the client's 60 Hz screen
 /// (FR-FI-06, `DISPLAY_HZ`).
 const T1_BUDGET_MS: f64 = 5.0;
 /// Pictures made before that average counts.
 const T1_SETTLE: u32 = 30;
+
+/// An NV12 picture already sitting in GPU memory on the video plane's shared
+/// Vulkan device (`R8_UNORM` luma + `R8G8_UNORM` chroma, `GENERAL` layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuPicture {
+    pub y_view: vk::ImageView,
+    pub uv_view: vk::ImageView,
+    pub width: u32,
+    pub height: u32,
+    pub full_range: bool,
+    pub matrix: Matrix,
+}
 
 /// When the console's pictures are due: the jitter buffer.
 pub trait Clock {
@@ -96,6 +110,39 @@ pub trait Maker {
     /// Makes the picture at `t` from kept pictures `a` (at 0) and `b` (at
     /// 1): between them below 1, a prediction above.
     fn make(&mut self, a: u64, b: u64, t: f32, out: &mut Frame) -> Result<()>;
+    /// Keeps `seq` and immediately synthesizes `(a, b, t)` in one step (T1 on
+    /// a shared GPU submits both in a single command buffer).
+    fn keep_and_make(
+        &mut self,
+        seq: u64,
+        frame: &Frame,
+        a: u64,
+        b: u64,
+        t: f32,
+        out: &mut Frame,
+    ) -> Result<()> {
+        self.keep(seq, frame)?;
+        self.make(a, b, t, out)
+    }
+    /// GPU views of the last synthesized picture, when sharing the presenter's
+    /// Vulkan device (zero readback).
+    fn made_gpu(&self) -> Option<GpuPicture> {
+        None
+    }
+    /// GPU views of a kept real picture already uploaded to T1, when sharing
+    /// the presenter's Vulkan device (zero re-upload).
+    fn kept_gpu(&self, _seq: u64) -> Option<GpuPicture> {
+        None
+    }
+    /// True GPU synthesis duration (for async makers whose `make` returns
+    /// before the GPU finishes).
+    fn last_make_time(&self) -> Option<Duration> {
+        None
+    }
+    /// Waits for any in-flight GPU work before shutdown.
+    fn finish_gpu(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// What to show now.
@@ -103,7 +150,7 @@ pub enum Out {
     Nothing,
     /// The console's picture.
     Real(Frame),
-    /// A made one, in [`Synth::made`].
+    /// A made one, in [`Synth::made`] (or [`Synth::made_gpu`] for zero-readback).
     Made,
 }
 
@@ -112,6 +159,20 @@ pub enum Out {
 pub struct Counts {
     pub between: u64,
     pub predicted: u64,
+}
+
+/// A picture already synthesized ahead of its display beat.
+#[derive(Debug, Clone, Copy)]
+enum Prepared {
+    /// Double: pre-synthesized `seq - 0.5` while `seq` waited in the jitter
+    /// buffer; ready on GPU by `ready_at`.
+    Double { seq: u64, ready_at: Instant },
+    /// Lowlat: pre-synthesized half-frame `pos` ahead of its beat `show_at`.
+    Lowlat {
+        pos: f64,
+        show_at: Instant,
+        between: bool,
+    },
 }
 
 pub struct Synth<M> {
@@ -126,11 +187,20 @@ pub struct Synth<M> {
     /// Double: the console's picture that goes out after the one made
     /// before it, and when.
     held: Option<(Frame, Instant)>,
+    /// Pre-synthesized frame waiting for its beat.
+    prepared: Option<Prepared>,
     made: Frame,
     /// Pictures to hand back to the plane.
     spare: Vec<Frame>,
     /// How long making a picture takes, on average.
     work: Duration,
+    /// Fast-attack, slow-decay tail estimate of synthesis time, so Lowlat
+    /// half-frame lead covers worst-case frames without missing their beat.
+    work_hi: Duration,
+    /// Double: smoothed extra delay beyond `period / 2` (0 when pre-synthesis
+    /// fits inside the jitter buffer wait).
+    double_overhead: Duration,
+    double_measured: bool,
     pub counts: Counts,
 }
 
@@ -144,16 +214,39 @@ impl<M: Maker> Synth<M> {
             kept_size: (0, 0),
             shown: None,
             held: None,
+            prepared: None,
             made: Frame::empty(),
             spare: Vec::new(),
             work: FIRST_GUESS,
+            work_hi: FIRST_GUESS,
+            double_overhead: FIRST_GUESS,
+            double_measured: false,
             counts: Counts::default(),
         }
     }
 
-    /// The picture [`Out::Made`] stands for.
+    /// The picture [`Out::Made`] stands for (CPU fallback path).
     pub fn made(&self) -> &Frame {
         &self.made
+    }
+
+    /// The GPU picture [`Out::Made`] stands for, when sharing the presenter's
+    /// Vulkan device (zero readback).
+    pub fn made_gpu(&self) -> Option<GpuPicture> {
+        self.maker.as_ref()?.made_gpu()
+    }
+
+    /// GPU picture of a real frame already uploaded to T1, when sharing the
+    /// presenter's Vulkan device (avoids re-uploading held/peeked frames).
+    pub fn kept_gpu(&self, seq: u64) -> Option<GpuPicture> {
+        self.maker.as_ref()?.kept_gpu(seq)
+    }
+
+    /// Waits for any in-flight async GPU work before shutdown.
+    pub fn finish_gpu(&mut self) {
+        if let Some(maker) = self.maker.as_mut() {
+            let _ = maker.finish_gpu();
+        }
     }
 
     /// Pictures done with, for their buffers.
@@ -166,8 +259,21 @@ impl<M: Maker> Synth<M> {
         if let Some((_, at)) = &self.held {
             return Some(*at);
         }
+        match self.prepared {
+            Some(Prepared::Lowlat { show_at, .. }) => return Some(show_at),
+            // Double: wait for the real frame to come due in Plane::take.
+            Some(Prepared::Double { .. }) => return None,
+            None => {}
+        }
         let next = self.next_predicted(clock)?;
-        Some(clock.due(next)? + self.half(clock) + GRACE)
+        let show_at = clock.due(next)? + self.half(clock) + self.grace_for(next);
+        // Lowlat half-frames start synthesizing one work-time before their beat
+        // so the picture lands right on time.
+        if self.is_lowlat_half(next) {
+            let lead = self.lead(clock);
+            return Some(show_at.checked_sub(lead).unwrap_or(show_at));
+        }
+        Some(show_at)
     }
 
     /// Picture `f` of the console came due.
@@ -175,8 +281,8 @@ impl<M: Maker> Synth<M> {
         let n = f.seq;
         let pos = n as f64;
         // The jitter buffer hands pictures out in order, unless the
-        // console's counter started over. (Lowlat may have kept this one
-        // already, from the jitter buffer, to make the one before it.)
+        // console's counter started over. (Lowlat or Double pre-synthesis may
+        // have kept this one already, from the jitter buffer.)
         let early = self.shown.is_some_and(|s| s < pos);
         if self.kept.last().is_some_and(|&k| k > n || (k == n && !early))
             || self.shown.is_some_and(|s| s > pos + MAX_AHEAD)
@@ -187,6 +293,7 @@ impl<M: Maker> Synth<M> {
             // Its turn never came: the loop was held up.
             self.spare.push(old);
         }
+        let prepared = self.prepared.take();
         let shown = self.shown.unwrap_or(f64::NEG_INFINITY);
         match self.mode {
             Synthesis::Off => {
@@ -207,37 +314,75 @@ impl<M: Maker> Synth<M> {
                 Out::Real(f)
             }
             Synthesis::Double => {
-                if !self.keep(&f) || shown == pos {
-                    // Synthesis just stopped, or it replaces its prediction.
-                    self.shown = Some(pos);
-                    return Out::Real(f);
-                }
-                if shown > pos {
-                    self.spare.push(f);
-                    return Out::Nothing;
-                }
-                let at = clock
-                    .due(pos)
-                    .map_or(now, |d| d + self.half(clock) + self.work);
-                if at <= now {
-                    // Too late for one before it.
-                    self.shown = Some(pos);
-                    return Out::Real(f);
-                }
-                let mid = pos - 0.5;
-                if shown < mid
-                    && let &[a, b] = self.kept.as_slice()
-                    && b == n
+                // Fast path: `n - 0.5` was already pre-synthesized while `n`
+                // waited in the jitter buffer.
+                if let Some(Prepared::Double { seq, ready_at }) = prepared
+                    && seq == n
+                    && shown < pos - 0.5
                 {
-                    let t = (mid - a as f64) / (n - a) as f64;
-                    if !self.make(a, b, t) {
+                    let due = clock.due(pos).unwrap_or(now);
+                    let leftover = ready_at.saturating_duration_since(due);
+                    self.record_double_overhead(leftover);
+                    let at = due + self.half(clock) + leftover;
+                    if at <= now {
                         self.shown = Some(pos);
                         return Out::Real(f);
                     }
                     self.counts.between += 1;
+                    self.shown = Some(pos - 0.5);
+                    self.held = Some((f, at));
+                    return Out::Made;
+                }
+
+                if shown == pos {
+                    if !self.keep(&f) {
+                        self.shown = Some(pos);
+                        return Out::Real(f);
+                    }
+                    self.shown = Some(pos);
+                    return Out::Real(f);
+                }
+                if shown > pos {
+                    self.keep(&f);
+                    self.spare.push(f);
+                    return Out::Nothing;
+                }
+                let due = clock.due(pos);
+                let mid = pos - 0.5;
+                let can_pair = shown < mid
+                    && self
+                        .kept
+                        .last()
+                        .is_some_and(|&a| n > a && n - a <= MAX_GAP && self.kept_size == (f.width, f.height));
+                if can_pair {
+                    let a = *self.kept.last().unwrap();
+                    let at_est = due.map_or(now, |d| d + self.half(clock) + self.work);
+                    if at_est <= now {
+                        self.keep(&f);
+                        self.shown = Some(pos);
+                        return Out::Real(f);
+                    }
+                    let t = (mid - a as f64) / (n - a) as f64;
+                    if !self.keep_and_make(&f, a, n, t) {
+                        self.shown = Some(pos);
+                        return Out::Real(f);
+                    }
+                    self.record_double_overhead(self.work);
+                    let at = due.map_or(now, |d| d + self.half(clock) + self.work);
+                    self.counts.between += 1;
                     self.shown = Some(mid);
                     self.held = Some((f, at));
                     return Out::Made;
+                }
+                if !self.keep(&f) {
+                    self.shown = Some(pos);
+                    return Out::Real(f);
+                }
+                let at = due.map_or(now, |d| d + self.half(clock) + self.double_overhead);
+                if at <= now {
+                    // Too late for one before it.
+                    self.shown = Some(pos);
+                    return Out::Real(f);
                 }
                 // Nothing to make before it (the first picture, or after a
                 // gap): it still goes out at its time, to keep the beat.
@@ -254,8 +399,8 @@ impl<M: Maker> Synth<M> {
         }
     }
 
-    /// No picture came due: shows a held one whose time came, or predicts
-    /// one that is late.
+    /// No picture came due: shows a held one whose time came, pre-synthesizes
+    /// ahead of the beat, or predicts one that is late.
     pub fn tick(&mut self, now: Instant, clock: &impl Clock) -> Out {
         if let Some((_, at)) = &self.held {
             if *at > now {
@@ -265,6 +410,32 @@ impl<M: Maker> Synth<M> {
             self.shown = Some(f.seq as f64);
             return Out::Real(f);
         }
+        // Release a pre-synthesized Lowlat half-frame right on its beat.
+        if let Some(Prepared::Lowlat {
+            pos,
+            show_at,
+            between,
+        }) = self.prepared
+        {
+            if show_at > now {
+                return Out::Nothing;
+            }
+            self.prepared = None;
+            if between {
+                self.counts.between += 1;
+            } else {
+                self.counts.predicted += 1;
+            }
+            self.shown = Some(pos);
+            return Out::Made;
+        }
+        // Double: pre-synthesize `next - 0.5` while `next` sits in the jitter
+        // buffer waiting for its due time, hiding synthesis latency.
+        if self.mode == Synthesis::Double && self.prepared.is_none() {
+            if self.try_prepare_double(now, clock) {
+                return Out::Nothing;
+            }
+        }
         let Some(mut next) = self.next_predicted(clock) else {
             return Out::Nothing;
         };
@@ -272,25 +443,63 @@ impl<M: Maker> Synth<M> {
             return Out::Nothing;
         };
         let half = self.half(clock);
-        let start = |p: f64| clock.due(p).map(|d| d + half + GRACE);
-        if start(next).is_none_or(|at| at > now) {
+        let show_at = |p: f64| clock.due(p).map(|d| d + half + self.grace_for(p));
+
+        // Lowlat half-frame (`b + 0.5`): start synthesizing `lead` ahead of
+        // `show_at` (or immediately if `b + 1` is already waiting in the
+        // jitter buffer!), then present right at `show_at`.
+        if self.is_lowlat_half(next) && next == b as f64 + 0.5 {
+            let Some(at) = show_at(next) else {
+                return Out::Nothing;
+            };
+            let b_plus_1_waiting = clock.waiting() == Some(b + 1);
+            let lead = self.lead(clock);
+            let start_at = at.checked_sub(lead).unwrap_or(at);
+            if !b_plus_1_waiting && start_at > now {
+                return Out::Nothing;
+            }
+            let between = if b_plus_1_waiting {
+                match self.make_from_waiting(b, clock) {
+                    Some(true) => true,
+                    Some(false) => return Out::Nothing,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !between {
+                let t = (next - a as f64) / (b - a) as f64;
+                if !self.make(a, b, t) {
+                    return Out::Nothing;
+                }
+            }
+            // If we are already at/past the beat (e.g. synchronous synthesis
+            // finished right on time), present immediately; otherwise hold
+            // until the exact beat `at`.
+            if Instant::now() >= at || now >= at {
+                if between {
+                    self.counts.between += 1;
+                } else {
+                    self.counts.predicted += 1;
+                }
+                self.shown = Some(next);
+                return Out::Made;
+            }
+            self.prepared = Some(Prepared::Lowlat {
+                pos: next,
+                show_at: at,
+                between,
+            });
+            return Out::Nothing;
+        }
+
+        if show_at(next).is_none_or(|at| at > now) {
             return Out::Nothing;
         }
         // Held up for longer than a step: go straight to the latest one due.
         let step = self.step();
-        while next + step <= b as f64 + MAX_AHEAD && start(next + step).is_some_and(|at| at <= now) {
+        while next + step <= b as f64 + MAX_AHEAD && show_at(next + step).is_some_and(|at| at <= now) {
             next += step;
-        }
-        if self.mode == Synthesis::Lowlat
-            && next == b as f64 + 0.5
-            && let Some(made) = self.make_from_waiting(b, clock)
-        {
-            if !made {
-                return Out::Nothing;
-            }
-            self.counts.between += 1;
-            self.shown = Some(next);
-            return Out::Made;
         }
         let t = (next - a as f64) / (b - a) as f64;
         if !self.make(a, b, t) {
@@ -302,12 +511,12 @@ impl<M: Maker> Synth<M> {
     }
 
     /// What synthesis costs the console's pictures on their way to the
-    /// screen: how much later they go out (doubling: half a period, plus
-    /// making the picture before each), and the time to make one, once one
-    /// was made.
+    /// screen: how much later they go out (doubling: half a period, plus any
+    /// synthesis time not hidden by the jitter buffer), and the time to make
+    /// one, once one was made.
     pub fn cost(&self, clock: &impl Clock) -> (Duration, Option<Duration>) {
         let delay = if self.mode == Synthesis::Double {
-            self.half(clock) + self.work
+            self.half(clock) + self.double_overhead
         } else {
             Duration::ZERO
         };
@@ -316,7 +525,11 @@ impl<M: Maker> Synth<M> {
     }
 
     fn step(&self) -> f64 {
-        if matches!(self.mode, Synthesis::Double | Synthesis::Lowlat) { 0.5 } else { 1.0 }
+        if matches!(self.mode, Synthesis::Double | Synthesis::Lowlat) {
+            0.5
+        } else {
+            1.0
+        }
     }
 
     /// How much later than due each position goes out.
@@ -326,6 +539,84 @@ impl<M: Maker> Synth<M> {
         } else {
             Duration::ZERO
         }
+    }
+
+    fn is_lowlat_half(&self, pos: f64) -> bool {
+        self.mode == Synthesis::Lowlat && (pos - pos.floor()).abs() > 0.1
+    }
+
+    /// Grace wait before predicting a missing real frame. Half-frames in
+    /// Lowlat have no real frame due at that beat, so they need no grace.
+    fn grace_for(&self, pos: f64) -> Duration {
+        if self.is_lowlat_half(pos) {
+            Duration::ZERO
+        } else {
+            GRACE
+        }
+    }
+
+    /// How far before a Lowlat half-frame's beat to start synthesizing it.
+    fn lead(&self, clock: &impl Clock) -> Duration {
+        self.work_hi.min(clock.period().mul_f64(0.4))
+    }
+
+    fn record_work(&mut self, measured: Duration) {
+        self.work = self.work.mul_f64(0.875) + measured.mul_f64(0.125);
+        self.work_hi = if measured > self.work_hi {
+            self.work_hi.mul_f64(0.5) + measured.mul_f64(0.5)
+        } else {
+            self.work_hi.mul_f64(0.95) + measured.mul_f64(0.05)
+        };
+    }
+
+    fn record_double_overhead(&mut self, overhead: Duration) {
+        if !self.double_measured {
+            self.double_overhead = overhead;
+            self.double_measured = true;
+        } else {
+            self.double_overhead =
+                self.double_overhead.mul_f64(0.875) + overhead.mul_f64(0.125);
+        }
+    }
+
+    /// Double: if the next console frame is already waiting in the jitter
+    /// buffer, upload it and pre-synthesize `seq - 0.5` now so it is ready
+    /// with zero stall when `seq` comes due.
+    fn try_prepare_double(&mut self, now: Instant, clock: &impl Clock) -> bool {
+        let Some(seq) = clock.waiting() else {
+            return false;
+        };
+        let Some(&a) = self.kept.last() else {
+            return false;
+        };
+        if seq <= a || seq - a > MAX_GAP {
+            return false;
+        }
+        let mid = seq as f64 - 0.5;
+        if self.shown.is_some_and(|s| s >= mid) {
+            return false;
+        }
+        let t = (mid - a as f64) / (seq - a) as f64;
+        let mut prepared = None;
+        clock.peek(seq, &mut |f| {
+            if self.kept_size == (f.width, f.height) {
+                let started = Instant::now();
+                let ok = self.keep_and_make(f, a, seq, t);
+                let ready_at = if self.maker.as_ref().and_then(Maker::last_make_time).is_some() {
+                    // Async GPU submit returned immediately: estimate completion.
+                    now + self.work
+                } else {
+                    // Sync maker already finished by now.
+                    now + started.elapsed()
+                };
+                prepared = Some((ok, ready_at));
+            }
+        });
+        if let Some((true, ready_at)) = prepared {
+            self.prepared = Some(Prepared::Double { seq, ready_at });
+            return true;
+        }
+        false
     }
 
     /// The next position to predict, if one may be.
@@ -343,7 +634,11 @@ impl<M: Maker> Synth<M> {
         }
         // The real one is waiting; it comes due by itself. Lowlat doesn't
         // wait for the one after it to make the one in between.
-        let real = if self.mode == Synthesis::Lowlat { next } else { next.ceil() };
+        let real = if self.mode == Synthesis::Lowlat {
+            next
+        } else {
+            next.ceil()
+        };
         if clock.waiting().is_some_and(|w| w as f64 <= real) {
             return None;
         }
@@ -357,12 +652,17 @@ impl<M: Maker> Synth<M> {
         if clock.waiting() != Some(b + 1) {
             return None;
         }
-        let mut kept = None;
-        clock.peek(b + 1, &mut |f| kept = Some(self.keep(f)));
-        match kept? {
-            false => Some(false),
-            true => Some(self.make(b, b + 1, 0.5)),
-        }
+        let mut res = None;
+        clock.peek(b + 1, &mut |f| {
+            if self.kept_size == (f.width, f.height) && !self.kept.contains(&f.seq) {
+                res = Some(self.keep_and_make(f, b, b + 1, 0.5));
+            } else if self.keep(f) {
+                res = Some(self.make(b, b + 1, 0.5));
+            } else {
+                res = Some(false);
+            }
+        });
+        res
     }
 
     /// Keeps `f` to make pictures from; false if synthesis stopped.
@@ -393,6 +693,32 @@ impl<M: Maker> Synth<M> {
         }
     }
 
+    /// Keeps `f` and immediately synthesizes `(a, b, t)` in one step.
+    fn keep_and_make(&mut self, f: &Frame, a: u64, b: u64, t: f64) -> bool {
+        if self.kept.contains(&f.seq) {
+            return self.make(a, b, t);
+        }
+        let Some(maker) = self.maker.as_mut() else {
+            return false;
+        };
+        let started = Instant::now();
+        match maker.keep_and_make(f.seq, f, a, b, t as f32, &mut self.made) {
+            Ok(()) => {
+                self.kept.push(f.seq);
+                if self.kept.len() > 2 {
+                    self.kept.remove(0);
+                }
+                let measured = maker.last_make_time().unwrap_or_else(|| started.elapsed());
+                self.record_work(measured);
+                true
+            }
+            Err(e) => {
+                self.stop(e);
+                false
+            }
+        }
+    }
+
     /// Makes the picture at `t` from kept `a` and `b`; false if synthesis
     /// stopped.
     fn make(&mut self, a: u64, b: u64, t: f64) -> bool {
@@ -402,7 +728,8 @@ impl<M: Maker> Synth<M> {
         let started = Instant::now();
         match maker.make(a, b, t as f32, &mut self.made) {
             Ok(()) => {
-                self.work = self.work.mul_f64(0.875) + started.elapsed().mul_f64(0.125);
+                let measured = maker.last_make_time().unwrap_or_else(|| started.elapsed());
+                self.record_work(measured);
                 true
             }
             Err(e) => {
@@ -418,11 +745,13 @@ impl<M: Maker> Synth<M> {
         self.mode = Synthesis::Off;
         self.maker = None;
         self.kept.clear();
+        self.prepared = None;
     }
 
     fn reset(&mut self) {
         self.kept.clear();
         self.shown = None;
+        self.prepared = None;
         if let Some((f, _)) = self.held.take() {
             self.spare.push(f);
         }
@@ -432,9 +761,12 @@ impl<M: Maker> Synth<M> {
 /// T1 with two slots: the two pictures kept.
 pub struct T1Maker {
     gpu: Arc<Gpu>,
+    /// True when `gpu` is shared with the video presenter (zero-readback NV12
+    /// path, async submissions without CPU stalls).
+    shared: bool,
     t1: Option<(T1, (u32, u32))>,
-    /// Which picture each slot holds.
-    slots: [Option<u64>; 2],
+    /// Which picture each slot holds, and its colour range / matrix.
+    slots: [Option<(u64, bool, Matrix)>; 2],
     /// The slot the next picture goes in.
     next: usize,
     /// The newest picture's colour range and matrix.
@@ -443,17 +775,31 @@ pub struct T1Maker {
     /// than `budget_ms`.
     light: bool,
     budget_ms: f64,
-    /// GPU time per made picture, moving average (ms), and pictures made.
+    /// GPU time per made picture: moving average, tail high-watermark, and last
+    /// single-frame measurement (ms), plus total pictures made.
     gpu_ms: f64,
+    gpu_hi_ms: f64,
+    last_ms: f64,
     made: u32,
 }
 
 impl T1Maker {
-    /// Opens the GPU and, given the pictures' size, sets T1 up for it ahead
-    /// of the first.
+    /// Opens a standalone Vulkan device and, given the pictures' size, sets T1
+    /// up for it ahead of the first (CPU readback fallback path).
     pub fn new(size: Option<(u32, u32)>) -> Result<T1Maker> {
+        Self::build(Gpu::new()?, false, size)
+    }
+
+    /// Sets up T1 on the video presenter's shared Vulkan device for
+    /// zero-readback GPU presentation.
+    pub fn with_shared(gpu: Arc<Gpu>, size: Option<(u32, u32)>) -> Result<T1Maker> {
+        Self::build(gpu, true, size)
+    }
+
+    fn build(gpu: Arc<Gpu>, shared: bool, size: Option<(u32, u32)>) -> Result<T1Maker> {
         let mut m = T1Maker {
-            gpu: Gpu::new()?,
+            gpu,
+            shared,
             t1: None,
             slots: [None; 2],
             next: 0,
@@ -461,6 +807,8 @@ impl T1Maker {
             light: false,
             budget_ms: T1_BUDGET_MS,
             gpu_ms: 0.0,
+            gpu_hi_ms: 0.0,
+            last_ms: 0.0,
             made: 0,
         };
         if let Some((w, h)) = size {
@@ -472,6 +820,11 @@ impl T1Maker {
     /// The GPU's name.
     pub fn device(&self) -> &str {
         &self.gpu.name
+    }
+
+    /// Whether this maker renders directly on the presenter's GPU (no readback).
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     fn ready(&mut self, width: u32, height: u32) -> Result<&mut T1> {
@@ -489,27 +842,83 @@ impl T1Maker {
         }
         Ok(&mut self.t1.as_mut().unwrap().0)
     }
+
+    fn find_slot(&self, seq: u64) -> Result<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.is_some_and(|(n, _, _)| n == seq))
+            .ok_or_else(|| anyhow!("picture {seq} isn't kept"))
+    }
+
+    fn record_gpu_ms(&mut self, ms: f64) -> Result<()> {
+        self.last_ms = ms;
+        if self.made == 0 {
+            self.gpu_ms = ms;
+            self.gpu_hi_ms = ms;
+        } else {
+            self.gpu_ms = 0.9 * self.gpu_ms + 0.1 * ms;
+            self.gpu_hi_ms = if ms > self.gpu_hi_ms {
+                0.75 * self.gpu_hi_ms + 0.25 * ms
+            } else {
+                0.97 * self.gpu_hi_ms + 0.03 * ms
+            };
+        }
+        self.made = self.made.saturating_add(1);
+        if !self.light
+            && self.made >= T1_SETTLE
+            && (self.gpu_ms > self.budget_ms || self.gpu_hi_ms > self.budget_ms)
+            && let Some((t1, (width, height))) = self.t1.as_mut()
+        {
+            t1.set_params(Params::light().fit(*width, *height))?;
+            self.light = true;
+            log::info!(
+                "T1 took {:.1} ms avg / {:.1} ms tail, over the {} ms budget: cheaper search from now on",
+                self.gpu_ms,
+                self.gpu_hi_ms,
+                self.budget_ms
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Maker for T1Maker {
     fn keep(&mut self, seq: u64, f: &Frame) -> Result<()> {
         let slot = self.next;
-        self.ready(f.width, f.height)?
-            .upload_planes(slot, [&f.y, &f.u, &f.v])?;
-        self.slots[slot] = Some(seq);
+        let shared = self.shared;
+        let prev_ms = {
+            let t1 = self.ready(f.width, f.height)?;
+            if shared {
+                t1.upload_planes_async(slot, [&f.y, &f.u, &f.v])?
+            } else {
+                t1.upload_planes(slot, [&f.y, &f.u, &f.v])?;
+                None
+            }
+        };
+        self.slots[slot] = Some((seq, f.full_range, f.matrix));
         self.next ^= 1;
         self.look = (f.full_range, f.matrix);
+        if let Some(ms) = prev_ms {
+            self.record_gpu_ms(ms)?;
+        }
         Ok(())
     }
 
     fn make(&mut self, a: u64, b: u64, t: f32, out: &mut Frame) -> Result<()> {
-        let slot = |seq: u64| {
-            self.slots
-                .iter()
-                .position(|&s| s == Some(seq))
-                .ok_or_else(|| anyhow!("picture {seq} isn't kept"))
-        };
-        let (a, b) = (slot(a)?, slot(b)?);
+        let (sa, sb) = (self.find_slot(a)?, self.find_slot(b)?);
+        let shared = self.shared;
+        if shared {
+            let prev_ms = {
+                let Some((t1, _)) = self.t1.as_mut() else {
+                    return Err(anyhow!("nothing kept yet"));
+                };
+                t1.synthesize_gpu_async(sa, sb, t)?
+            };
+            if let Some(ms) = prev_ms {
+                self.record_gpu_ms(ms)?;
+            }
+            return Ok(());
+        }
         let Some((t1, (width, height))) = self.t1.as_mut() else {
             return Err(anyhow!("nothing kept yet"));
         };
@@ -520,26 +929,100 @@ impl Maker for T1Maker {
         out.y.resize(n, 0);
         out.u.resize(n / 4, 0);
         out.v.resize(n / 4, 0);
-        let stats = t1.synthesize_planes(a, b, t, Some([&mut out.y, &mut out.u, &mut out.v]))?;
+        let stats = t1.synthesize_planes(sa, sb, t, Some([&mut out.y, &mut out.u, &mut out.v]))?;
         let ms = if stats.gpu_ms() > 0.0 {
             stats.gpu_ms()
         } else {
             stats.wall_ms
         };
-        self.gpu_ms = if self.made == 0 {
-            ms
+        self.record_gpu_ms(ms)?;
+        Ok(())
+    }
+
+    fn keep_and_make(
+        &mut self,
+        seq: u64,
+        f: &Frame,
+        a: u64,
+        b: u64,
+        t: f32,
+        out: &mut Frame,
+    ) -> Result<()> {
+        if !self.shared {
+            self.keep(seq, f)?;
+            return self.make(a, b, t, out);
+        }
+        // Combined single-submit upload + pyramid + synthesize on the shared GPU!
+        let slot = self.next;
+        let sa = if a == seq { slot } else { self.find_slot(a)? };
+        let sb = if b == seq { slot } else { self.find_slot(b)? };
+        let prev_ms = self.ready(f.width, f.height)?.upload_and_synthesize_gpu_async(
+            slot,
+            [&f.y, &f.u, &f.v],
+            sa,
+            sb,
+            t,
+        )?;
+        self.slots[slot] = Some((seq, f.full_range, f.matrix));
+        self.next ^= 1;
+        self.look = (f.full_range, f.matrix);
+        if let Some(ms) = prev_ms {
+            self.record_gpu_ms(ms)?;
+        }
+        Ok(())
+    }
+
+    fn made_gpu(&self) -> Option<GpuPicture> {
+        if !self.shared {
+            return None;
+        }
+        let (t1, (width, height)) = self.t1.as_ref()?;
+        let (y_view, uv_view) = t1.output_views();
+        Some(GpuPicture {
+            y_view,
+            uv_view,
+            width: *width,
+            height: *height,
+            full_range: self.look.0,
+            matrix: self.look.1,
+        })
+    }
+
+    fn kept_gpu(&self, seq: u64) -> Option<GpuPicture> {
+        if !self.shared {
+            return None;
+        }
+        let (t1, (width, height)) = self.t1.as_ref()?;
+        let slot = self
+            .slots
+            .iter()
+            .position(|s| s.is_some_and(|(n, _, _)| n == seq))?;
+        let (_, full_range, matrix) = self.slots[slot]?;
+        let (y_view, uv_view) = t1.slot_views(slot)?;
+        Some(GpuPicture {
+            y_view,
+            uv_view,
+            width: *width,
+            height: *height,
+            full_range,
+            matrix,
+        })
+    }
+
+    fn last_make_time(&self) -> Option<Duration> {
+        if !self.shared {
+            return None;
+        }
+        if self.made == 0 {
+            Some(FIRST_GUESS)
         } else {
-            0.9 * self.gpu_ms + 0.1 * ms
-        };
-        self.made = self.made.saturating_add(1);
-        if !self.light && self.made >= T1_SETTLE && self.gpu_ms > self.budget_ms {
-            t1.set_params(Params::light().fit(*width, *height))?;
-            self.light = true;
-            log::info!(
-                "T1 took {:.1} ms a picture, over the {} ms budget: cheaper search from now on",
-                self.gpu_ms,
-                self.budget_ms
-            );
+            Some(Duration::from_secs_f64((self.last_ms / 1000.0).max(0.0)))
+        }
+    }
+
+    fn finish_gpu(&mut self) -> Result<()> {
+        if let Some((t1, _)) = self.t1.as_mut() {
+            let _ = t1.wait_idle()?;
         }
         Ok(())
     }
@@ -719,24 +1202,52 @@ mod tests {
     }
 
     #[test]
+    fn double_pre_synthesizes_waiting_frame_to_eliminate_work_delay() {
+        let b = beat();
+        let mut s = Synth::new(Synthesis::Double, Some(Fake::default()));
+        let half = P / 2;
+        assert_eq!(arrive(&mut s, &b, 0, at(&b, 0.0)), "-");
+        let shows0 = s.deadline(&b).unwrap();
+        assert_eq!(tick(&mut s, &b, shows0), "real 0");
+        // Picture 1 arrives early in the jitter buffer (3 ms before due(1)):
+        // tick pre-synthesizes 0.5 immediately during the wait.
+        *b.waiting.borrow_mut() = Some(1);
+        assert_eq!(tick(&mut s, &b, at(&b, 1.0) - Duration::from_millis(3)), "-");
+        assert_eq!(s.maker.as_ref().unwrap().made, [(0, 1, 0.5)]);
+        // When 1 comes due, 0.5 goes out immediately and 1 is held only `half`
+        // (zero extra `work` delay!).
+        *b.waiting.borrow_mut() = None;
+        assert_eq!(arrive(&mut s, &b, 1, at(&b, 1.0)), "made 0.5");
+        assert_eq!(s.maker.as_ref().unwrap().made.len(), 1);
+        let shows1 = s.deadline(&b).unwrap();
+        assert_eq!(shows1, at(&b, 1.0) + half);
+        assert_eq!(s.cost(&b).0, half);
+    }
+
+    #[test]
     fn lowlat_shows_real_pictures_when_due_and_fills_each_half() {
         let b = beat();
         let mut s = Synth::new(Synthesis::Lowlat, Some(Fake::default()));
         assert_eq!(arrive(&mut s, &b, 0, at(&b, 0.0)), "real 0");
         assert_eq!(arrive(&mut s, &b, 1, at(&b, 1.0)), "real 1");
-        // Nothing waits: 1.5 is predicted from 0 and 1 at its time, t = 1.5.
-        let deadline = s.deadline(&b).unwrap();
-        assert_eq!(deadline, at(&b, 1.5) + GRACE);
-        assert_eq!(tick(&mut s, &b, deadline - Duration::from_millis(1)), "-");
-        assert_eq!(tick(&mut s, &b, deadline), "made 1.5");
+        // Nothing waits: 1.5 starts synthesizing `lead` ahead of its beat
+        // (no GRACE on half-frames) and lands right on due(1.5).
+        let prep = s.deadline(&b).unwrap();
+        assert!(prep < at(&b, 1.5), "expected lead before due(1.5)");
+        assert_eq!(tick(&mut s, &b, prep - Duration::from_millis(1)), "-");
+        // Prepares at `prep` and holds until exact beat `due(1.5)`.
+        assert_eq!(tick(&mut s, &b, prep), "-");
         assert_eq!(s.maker.as_ref().unwrap().made, [(0, 1, 1.5)]);
+        assert_eq!(s.deadline(&b), Some(at(&b, 1.5)));
+        assert_eq!(tick(&mut s, &b, at(&b, 1.5)), "made 1.5");
         assert_eq!(arrive(&mut s, &b, 2, at(&b, 2.0)), "real 2");
-        // 3 already waits: 2.5 is made between 2 and 3, from the jitter
-        // buffer, and 3 isn't kept twice when it comes due.
+        // 3 already waits: 2.5 is pre-made between 2 and 3 from the jitter
+        // buffer, shown right at due(2.5), and 3 isn't kept twice when due.
         *b.waiting.borrow_mut() = Some(3);
-        let d = s.deadline(&b).unwrap();
-        assert_eq!(tick(&mut s, &b, d), "made 0.5");
+        assert_eq!(tick(&mut s, &b, at(&b, 2.1)), "-");
         assert_eq!(s.maker.as_ref().unwrap().made[1], (2, 3, 0.5));
+        assert_eq!(s.deadline(&b), Some(at(&b, 2.5)));
+        assert_eq!(tick(&mut s, &b, at(&b, 2.5)), "made 0.5");
         *b.waiting.borrow_mut() = None;
         assert_eq!(arrive(&mut s, &b, 3, at(&b, 3.0)), "real 3");
         assert_eq!(s.kept, [2, 3]);
@@ -744,9 +1255,20 @@ mod tests {
         assert_eq!(s.cost(&b).0, Duration::ZERO);
         // 4 is late: 3.5, 4, 4.5 and 5 from 2 and 3 (t = 1.5 to 3), up to
         // two past the newest.
-        for p in ["1.5", "2", "2.5", "3"] {
+        // 3.5 prepares then shows at due(3.5):
+        let d = s.deadline(&b).unwrap();
+        assert_eq!(tick(&mut s, &b, d), "-");
+        assert_eq!(tick(&mut s, &b, at(&b, 3.5)), "made 1.5");
+        // 4, 4.5, 5:
+        for (pos, p) in [(4.0, "2"), (4.5, "2.5"), (5.0, "3")] {
             let d = s.deadline(&b).unwrap();
-            assert_eq!(tick(&mut s, &b, d), format!("made {p}"));
+            let got = tick(&mut s, &b, d);
+            let out = if got == "-" {
+                tick(&mut s, &b, at(&b, pos))
+            } else {
+                got
+            };
+            assert_eq!(out, format!("made {p}"));
         }
         assert_eq!(s.deadline(&b), None);
         assert_eq!(s.counts, Counts { between: 1, predicted: 5 });
@@ -809,7 +1331,10 @@ mod tests {
         m.keep(2, &square(2, 104)).unwrap();
         let mut out = Frame::empty();
         m.make(1, 2, 0.5, &mut out).unwrap();
-        assert_eq!((out.width, out.height, out.y.len(), out.u.len()), (320, 256, w * h, w * h / 4));
+        assert_eq!(
+            (out.width, out.height, out.y.len(), out.u.len()),
+            (320, 256, w * h, w * h / 4)
+        );
         // The square's left edge is halfway, at 100.
         let row = &out.y[128 * w..129 * w];
         assert!(row[98] < 60 && row[102] > 200, "{:?}", &row[94..108]);

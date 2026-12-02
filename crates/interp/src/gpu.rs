@@ -31,7 +31,7 @@ const IMAGE_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
 );
 
 pub struct Gpu {
-    _entry: ash::Entry,
+    _entry: Option<ash::Entry>,
     pub(crate) instance: ash::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) device: ash::Device,
@@ -44,10 +44,13 @@ pub struct Gpu {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// Nanoseconds per timestamp tick; `None` if the queue has no timestamps.
     pub(crate) timestamp_period: Option<f64>,
+    /// True when `Gpu` created (and must destroy) `instance` and `device`.
+    owned_device: bool,
     pub name: String,
     pub driver: String,
     pub device_type: vk::PhysicalDeviceType,
     pub subgroup_size: u32,
+    pub shader_float16: bool,
 }
 
 impl Gpu {
@@ -113,7 +116,7 @@ impl Gpu {
 
         match Self::open(&instance) {
             Ok(opened) => Ok(Arc::new(Gpu {
-                _entry: entry,
+                _entry: Some(entry),
                 instance,
                 debug,
                 device: opened.device,
@@ -123,10 +126,12 @@ impl Gpu {
                 queue_family: opened.queue_family,
                 memory: opened.memory,
                 timestamp_period: opened.timestamp_period,
+                owned_device: true,
                 name: opened.name,
                 driver: opened.driver,
                 device_type: opened.device_type,
                 subgroup_size: opened.subgroup_size,
+                shader_float16: opened.shader_float16,
             })),
             Err(e) => {
                 // SAFETY: nothing else was created from the instance.
@@ -191,8 +196,11 @@ impl Gpu {
             .queue_priorities(&priorities)];
         let features =
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
+        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(c.shader_float16);
         let extensions = [ash::khr::push_descriptor::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
+            .push_next(&mut vk12)
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
             .enabled_features(&features);
@@ -215,7 +223,61 @@ impl Gpu {
             driver: c.driver,
             device_type: c.device_type,
             subgroup_size: c.subgroup_size,
+            shader_float16: c.shader_float16,
         })
+    }
+
+    /// Wraps an existing Vulkan 1.2+ device and compute-capable queue owned by
+    /// the caller so T1 can synthesize directly into GPU images presented by
+    /// the caller (zero readback).
+    ///
+    /// # Safety
+    /// `instance`, `physical`, `device` and `queue` must be valid Vulkan
+    /// handles that outlive the returned `Gpu` and every `T1` created from it.
+    /// `device` must have `VK_KHR_push_descriptor` and
+    /// `shaderStorageImageExtendedFormats` enabled (and `shaderFloat16` if
+    /// `shader_float16` is true); `queue` must belong to `queue_family` and
+    /// not be submitted to concurrently with T1.
+    pub unsafe fn from_shared(
+        instance: ash::Instance,
+        physical: vk::PhysicalDevice,
+        device: ash::Device,
+        queue: vk::Queue,
+        queue_family: u32,
+        shader_float16: bool,
+    ) -> Result<Arc<Gpu>> {
+        let c = Candidate::check(&instance, physical)?;
+        // SAFETY: plain queries on a live instance / physical device.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let Some(fam) = families.get(queue_family as usize) else {
+            bail!("{}: bad queue family {queue_family}", c.name);
+        };
+        if !fam.queue_flags.contains(vk::QueueFlags::COMPUTE) {
+            bail!("{}: queue family {queue_family} lacks COMPUTE", c.name);
+        }
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        let timestamp_period =
+            (fam.timestamp_valid_bits > 0).then_some(f64::from(props.limits.timestamp_period));
+        let push_descriptor = ash::khr::push_descriptor::Device::new(&instance, &device);
+        let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
+        Ok(Arc::new(Gpu {
+            _entry: None,
+            instance,
+            debug: None,
+            device,
+            push_descriptor,
+            queue,
+            queue_lock: Mutex::new(()),
+            queue_family,
+            memory,
+            timestamp_period,
+            owned_device: false,
+            name: c.name,
+            driver: c.driver,
+            device_type: c.device_type,
+            subgroup_size: c.subgroup_size,
+            shader_float16: shader_float16 && c.shader_float16,
+        }))
     }
 
     /// Whether the queue records timestamps (stage times are zero otherwise).
@@ -241,6 +303,9 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        if !self.owned_device {
+            return;
+        }
         // SAFETY: every object created from the device is owned by
         // something holding an Arc<Gpu>, so all of them are gone by now.
         unsafe {
@@ -265,6 +330,7 @@ struct Opened {
     driver: String,
     device_type: vk::PhysicalDeviceType,
     subgroup_size: u32,
+    shader_float16: bool,
 }
 
 struct Candidate {
@@ -275,6 +341,7 @@ struct Candidate {
     driver: String,
     device_type: vk::PhysicalDeviceType,
     subgroup_size: u32,
+    shader_float16: bool,
 }
 
 impl Candidate {
@@ -322,13 +389,13 @@ impl Candidate {
             {
                 bail!("{name}: no subgroup arithmetic in compute shaders");
             }
-            if instance
-                .get_physical_device_features(pd)
-                .shader_storage_image_extended_formats
-                == 0
-            {
+            let mut vk12_feats = vk::PhysicalDeviceVulkan12Features::default();
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut vk12_feats);
+            instance.get_physical_device_features2(pd, &mut feats2);
+            if feats2.features.shader_storage_image_extended_formats == 0 {
                 bail!("{name}: no shaderStorageImageExtendedFormats");
             }
+            let shader_float16 = vk12_feats.shader_float16 != 0;
             for format in [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM] {
                 let features = instance
                     .get_physical_device_format_properties(pd, format)
@@ -360,6 +427,7 @@ impl Candidate {
                 driver,
                 device_type: props.device_type,
                 subgroup_size: subgroup.subgroup_size,
+                shader_float16,
             })
         }
     }
