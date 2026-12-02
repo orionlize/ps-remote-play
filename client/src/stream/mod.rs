@@ -13,13 +13,14 @@
 //! (direct streams have none). Not here yet: the egui overlay.
 
 mod gateway;
-mod hud;
+pub mod hud;
 mod jitter;
 pub mod keys;
 mod native;
 mod ping;
 pub mod profile;
 mod synth;
+mod usage;
 pub mod video;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -36,6 +37,7 @@ use chiaki::session::{AudioHeader, Event, Handler, Session, SessionConfig, Video
 use native::{DecodeError, Decoded, Decoder, Opus, Sdl};
 pub use gateway::{Device, InUse, Via, refused};
 pub use profile::{Path, Quality};
+pub use hud::Hud;
 pub use synth::Synthesis;
 pub use video::Surface;
 use video::Plane;
@@ -128,6 +130,19 @@ pub struct StreamStats {
     /// Of the pictures shown, the share frame synthesis made; None with
     /// synthesis off.
     pub made_share: Option<f32>,
+    /// How much later the console's pictures go on screen for frame
+    /// synthesis (doubling holds each back half a period, plus making the
+    /// one before it); None with synthesis off.
+    pub synth_delay_ms: Option<f32>,
+    /// Time to make one picture, on average; None until one is made.
+    pub synth_make_ms: Option<f32>,
+    /// The machine's CPU, percent busy, and this app's share of it.
+    pub cpu: Option<f32>,
+    pub app_cpu: Option<f32>,
+    /// Memory in use and installed, and this app's, in MB.
+    pub mem_used_mb: Option<f32>,
+    pub mem_total_mb: Option<f32>,
+    pub app_mem_mb: Option<f32>,
 }
 
 /// A gamepad's state: buttons as bits in `Button::ALL` order.
@@ -182,7 +197,7 @@ pub trait Stream: Send + Sync {
     /// Since the last call.
     fn stats(&self) -> StreamStats;
     /// The numbers over the picture's top-left corner, or none.
-    fn set_hud(&self, text: Option<String>);
+    fn set_hud(&self, hud: Option<Hud>);
     /// Answers `StreamEvent::PinNeeded`: 4 digits.
     fn set_login_pin(&self, pin: &str);
     /// Through a gateway: carry on from a fresh socket now, as after a
@@ -263,6 +278,8 @@ struct Shared {
     rtt: Mutex<Option<(Duration, Instant)>>,
     /// The counters at the last stats call.
     last: Mutex<Counters>,
+    /// CPU and memory, for the HUD.
+    usage: Mutex<usage::Usage>,
 }
 
 /// What the stats are worked out from.
@@ -614,6 +631,7 @@ impl Pipeline {
                 decoded: 0,
                 decode_ns: 0,
             }),
+            usage: Mutex::default(),
         });
         let for_decoder = shared.clone();
         let decode = std::thread::Builder::new()
@@ -762,7 +780,7 @@ impl Stream for LiveStream {
         let secs = now.at.duration_since(last.at).as_secs_f32().max(1e-3);
         let pictures = now.decoded.saturating_sub(last.decoded);
         let shown = now.shown.saturating_sub(last.shown);
-        let stats = StreamStats {
+        let mut stats = StreamStats {
             width: s.width.load(Ordering::Relaxed),
             height: s.height.load(Ordering::Relaxed),
             fps: shown as f32 / secs,
@@ -785,13 +803,25 @@ impl Stream for LiveStream {
             made_share: (synthesis != Synthesis::Off).then(|| {
                 now.made.saturating_sub(last.made) as f32 / shown.max(1) as f32
             }),
+            ..StreamStats::default()
         };
+        if synthesis != Synthesis::Off {
+            let (delay, make) = s.plane.synth_cost();
+            stats.synth_delay_ms = Some(delay.as_secs_f32() * 1000.0);
+            stats.synth_make_ms = make.map(|m| m.as_secs_f32() * 1000.0);
+        }
+        let u = lock(&s.usage).sample();
+        stats.cpu = u.cpu;
+        stats.app_cpu = u.app_cpu;
+        stats.mem_used_mb = u.mem_used_mb;
+        stats.mem_total_mb = u.mem_total_mb;
+        stats.app_mem_mb = u.app_mem_mb;
         *last = now;
         stats
     }
 
-    fn set_hud(&self, text: Option<String>) {
-        self.shared.plane.set_hud(text);
+    fn set_hud(&self, hud: Option<Hud>) {
+        self.shared.plane.set_hud(hud);
     }
 
     fn set_login_pin(&self, pin: &str) {

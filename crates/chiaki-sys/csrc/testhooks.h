@@ -18,4 +18,10 @@ bool ps_test_uplink_cut(void);
 void ps_test_set_fake_loss(uint32_t permille);
 uint32_t ps_test_fake_loss(void);
 
+// What the LaunchSpec asks for as afkTimeout and afkTimeoutDisconnect
+// (chiaki-ng's fixed 100 unless set). Read when a session starts.
+void ps_test_set_afk_timeouts(uint32_t afk, uint32_t afk_disconnect);
+uint32_t ps_test_afk_timeout(void);
+uint32_t ps_test_afk_timeout_disconnect(void);
+
 #endif

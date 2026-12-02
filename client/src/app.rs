@@ -1612,7 +1612,7 @@ impl AppView {
                 .filter(|(_, until)| now < *until)
                 .map(|(n, _)| n.as_str());
             live.stream
-                .set_hud(crate::pages::stream::hud_text(&self.stats, self.settings.overlay, hint, note));
+                .set_hud(crate::pages::stream::hud(&self.stats, self.settings.overlay, hint, note));
         }
     }
 

@@ -89,12 +89,16 @@ pub struct Params {
     pub static_texture: f32,
     /// Scene change if the mean block cost (8-bit units) exceeds this...
     pub cut_mean: f32,
-    /// ...or exceeds `cut_hist_cost` while the luma histograms of the two
-    /// frames differ by more than `cut_hist` (sum of absolute differences of
-    /// the bin fractions, 0 to 2: a fast camera turn stays under 0.55, cuts
-    /// and flashes go over 0.6)...
+    /// ...or exceeds both `cut_hist_cost` and `cut_hist_spike` times its
+    /// recent average (after a few calls without a scene change) while the
+    /// luma histograms of the two frames differ by more than `cut_hist` (sum
+    /// of absolute differences of the bin fractions, 0 to 2: a fast camera
+    /// turn stays under 0.55, cuts and flashes go over 0.6, and so does a
+    /// branch sweeping across the view, which costs only a little more than
+    /// the busy frames around it)...
     pub cut_hist: f32,
     pub cut_hist_cost: f32,
+    pub cut_hist_spike: f32,
     /// ...or exceeds both `cut_spike` times its recent average and
     /// `cut_spike_min` (after a few calls without a scene change)...
     pub cut_spike: f32,
@@ -126,6 +130,7 @@ impl Default for Params {
             cut_mean: 16.0,
             cut_hist: 0.6,
             cut_hist_cost: 6.0,
+            cut_hist_spike: 1.8,
             cut_spike: 4.0,
             cut_spike_min: 4.0,
             cut_bad_cost: 32.0,
@@ -239,6 +244,7 @@ struct CutPc {
     spike_limit: f32,
     hist_lod: i32,
     hist_cost: f32,
+    hist_spike: f32,
     hist_limit: f32,
 }
 
@@ -262,7 +268,7 @@ struct SynthPc {
 const _: () = assert!(size_of::<DownPc>() == 16);
 const _: () = assert!(size_of::<MePc>() == 80);
 const _: () = assert!(size_of::<SplatPc>() == 16);
-const _: () = assert!(size_of::<CutPc>() == 32);
+const _: () = assert!(size_of::<CutPc>() == 36);
 const _: () = assert!(size_of::<SynthPc>() == 48);
 
 fn bytes<T: Copy>(value: &T) -> &[u8] {
@@ -964,7 +970,12 @@ impl T1 {
         Ok(())
     }
 
-    fn copy_in(&mut self, slot: usize, [y, u, v]: [&[u8]; 3], pyramid: bool) -> Result<UploadStats> {
+    fn copy_in(
+        &mut self,
+        slot: usize,
+        [y, u, v]: [&[u8]; 3],
+        pyramid: bool,
+    ) -> Result<UploadStats> {
         ensure!(slot < self.slots.len(), "no slot {slot}");
         self.check_planes([y.len(), u.len(), v.len()])?;
         let n = (self.width * self.height) as usize;
@@ -1196,6 +1207,11 @@ impl T1 {
             },
             hist_lod: HIST_LEVEL.min(p.levels - 1) as i32,
             hist_cost: p.cut_hist_cost,
+            hist_spike: if self.history_calls >= HISTORY_MIN_CALLS {
+                p.cut_hist_spike * self.cost_history
+            } else {
+                0.0
+            },
             hist_limit: p.cut_hist,
         };
         let binds = [

@@ -181,8 +181,8 @@ impl Stream for FakeStream {
         *self.stats.lock().unwrap()
     }
 
-    fn set_hud(&self, text: Option<String>) {
-        *self.hud.lock().unwrap() = text;
+    fn set_hud(&self, hud: Option<stream::Hud>) {
+        *self.hud.lock().unwrap() = hud.map(|h| h.to_string());
     }
 
     fn set_login_pin(&self, pin: &str) {
@@ -1945,22 +1945,27 @@ fn the_picture_shows_frame_rate_and_latency(cx: &mut TestAppContext) {
     let hud = || fake.world().hud.lock().unwrap().clone();
     stream(&view, cx);
     // Nothing measured yet; how to get out says so for a while.
-    assert_eq!(hud().as_deref(), Some("帧率 -- · 延迟 -- · 按 Esc 打开菜单"));
+    assert_eq!(hud().as_deref(), Some("帧率 -- FPS\n延迟 -- ms\nCPU -- % · 本应用 -- %\n内存 -- GB · 本应用 -- MB\n按 Esc 打开菜单"));
     *fake.world().stats.lock().unwrap() = StreamStats {
         width: 1920,
         height: 1080,
         fps: 59.6,
         rtt_ms: Some(11.6),
+        cpu: Some(23.4),
+        app_cpu: Some(4.2),
+        mem_used_mb: Some(6348.8),
+        mem_total_mb: Some(15974.4),
+        app_mem_mb: Some(412.3),
         ..StreamStats::default()
     };
     wait(cx, Duration::from_millis(600));
-    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 12 ms · 按 Esc 打开菜单"));
+    assert_eq!(hud().as_deref(), Some("帧率 60 FPS\n延迟 12 ms\nCPU 23 % · 本应用 4 %\n内存 6.2/16 GB · 本应用 412 MB\n按 Esc 打开菜单"));
     wait(cx, Duration::from_secs(10));
-    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 12 ms"));
+    assert_eq!(hud().as_deref(), Some("帧率 60 FPS\n延迟 12 ms\nCPU 23 % · 本应用 4 %\n内存 6.2/16 GB · 本应用 412 MB"));
     // The console stopped answering pings.
     fake.world().stats.lock().unwrap().rtt_ms = None;
     wait(cx, Duration::from_millis(600));
-    assert_eq!(hud().as_deref(), Some("帧率 60 · 延迟 --"));
+    assert_eq!(hud().as_deref(), Some("帧率 60 FPS\n延迟 -- ms\nCPU 23 % · 本应用 4 %\n内存 6.2/16 GB · 本应用 412 MB"));
     // Settings: 统计浮层 off.
     view.update(cx, |v, _| v.settings.overlay = Overlay::Off);
     wait(cx, Duration::from_millis(600));
@@ -1984,17 +1989,33 @@ fn the_detailed_hud_tells_network_loss_from_skipped_pictures(cx: &mut TestAppCon
         buffer_ms: 23.4,
         rtt_ms: Some(68.0),
         made_share: Some(0.034),
+        synth_delay_ms: Some(0.0),
+        synth_make_ms: Some(3.96),
+        cpu: Some(91.0),
+        app_cpu: Some(12.0),
+        mem_used_mb: Some(6348.8),
+        mem_total_mb: Some(15974.4),
+        app_mem_mb: Some(412.3),
     };
     wait(cx, Duration::from_millis(600));
     assert_eq!(
         fake.world().hud.lock().unwrap().as_deref(),
-        Some("帧率 60 · 延迟 68 ms · 5.8 Mbps · 解码 3.2 ms · 缓冲 23 ms · 丢帧 2 · 跳帧 7 · 补帧 3.4%")
+        Some(
+            "帧率 60 FPS\n延迟 68 ms\n码率 5.8 Mbps\n解码 3.2 ms · 缓冲 23 ms\n丢帧 2 · 跳帧 7\n\
+             补帧 +0.0 ms · 占比 3.4 % · 生成 4.0 ms\nCPU 91 % · 本应用 12 %\n内存 6.2/16 GB · 本应用 412 MB"
+        )
     );
-    // Doubling: half the pictures are made.
-    fake.world().stats.lock().unwrap().made_share = Some(0.5);
+    // Doubling: half the pictures are made, each held back half a period
+    // and the making.
+    {
+        let world = fake.world();
+        let mut st = world.stats.lock().unwrap();
+        st.made_share = Some(0.5);
+        st.synth_delay_ms = Some(12.3);
+    }
     wait(cx, Duration::from_millis(600));
     let hud = fake.world().hud.lock().unwrap().clone().unwrap();
-    assert!(hud.ends_with("跳帧 7 · 补帧 50%"), "{hud}");
+    assert!(hud.contains("\n补帧 +12.3 ms · 占比 50 % · 生成 4.0 ms\n"), "{hud}");
 }
 
 #[gpui::test]
@@ -2064,7 +2085,7 @@ fn esc_opens_the_menu_and_q_in_it_leaves_the_stream(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.stream_menu));
     // The hint has done its job.
     wait(cx, Duration::from_millis(200));
-    assert_eq!(fake.world().hud.lock().unwrap().as_deref(), Some("帧率 -- · 延迟 --"));
+    assert_eq!(fake.world().hud.lock().unwrap().as_deref(), Some("帧率 -- FPS\n延迟 -- ms\nCPU -- % · 本应用 -- %\n内存 -- GB · 本应用 -- MB"));
     // Esc again goes back to the game.
     cx.simulate_keystrokes("escape");
     view.read_with(cx, |v, _| assert!(!v.stream_menu));

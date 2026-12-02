@@ -86,9 +86,28 @@ const CHIAKI_SOURCES: &[&str] = &[
 /// The M0 experiments' switches (`csrc/testhooks.h`, off unless `probe m0`
 /// sets them): an uplink cut drops what Takion sends and holds ctrl's
 /// messages until it ends; fake loss replaces the congestion report's
-/// figures. And a log line with what the console's stream info says about
-/// timeouts and profiles, which chiaki decodes but drops.
+/// figures; the LaunchSpec's AFK timeouts can be set. And a log line with
+/// what the console's stream info says about timeouts and profiles, which
+/// chiaki decodes but drops.
 const PATCHES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "launchspec.c",
+        &[
+            (
+                "#include <stdio.h>\n",
+                "#include <stdio.h>\n#include \"testhooks.h\" // ps-streaming\n",
+            ),
+            (
+                "\t\t\t\"\\\"afkTimeout\\\":100,\"\n\t\t\t\"\\\"afkTimeoutDisconnect\\\":100\"\n",
+                "\t\t\t\"\\\"afkTimeout\\\":%u,\" // ps-streaming: M0 experiments\n\t\t\t\"\\\"afkTimeoutDisconnect\\\":%u\"\n",
+            ),
+            (
+                "\t\t\tlaunch_spec->bw_kbps_sent, launch_spec->mtu, launch_spec->rtt,\n",
+                "\t\t\tlaunch_spec->bw_kbps_sent, launch_spec->mtu, launch_spec->rtt,\n\
+                 \t\t\t(unsigned int)ps_test_afk_timeout(), (unsigned int)ps_test_afk_timeout_disconnect(),\n",
+            ),
+        ],
+    ),
     (
         "streamconnection.c",
         &[(

@@ -16,7 +16,8 @@ use gpui_component::{IconName, Sizable as _, Size, h_flex, v_flex};
 
 use crate::app::{AppView, Link, PANEL_AFTER, Page, Screen, Session};
 use crate::model::*;
-use crate::stream::{self, StreamStats};
+use crate::stream::hud::{Row, Tone as HudTone};
+use crate::stream::{self, Hud, StreamStats};
 use crate::theme as t;
 use crate::ui::{self, Rich, Tone};
 
@@ -24,44 +25,107 @@ use crate::ui::{self, Rich, Tone};
 const RETRY_EVERY: u64 = 3;
 
 /// Over the picture's top-left corner, drawn by the video plane
-/// (stream::hud): the frame rate on screen and the network round trip, more
-/// with the detailed overlay, a note from the gateway (a step down), and for
-/// a while after the picture comes, how to get to the menu. None: nothing to
-/// show.
-pub fn hud_text(st: &StreamStats, overlay: Overlay, menu_hint: bool, note: Option<&str>) -> Option<String> {
-    let fps = if st.width == 0 {
-        "--".to_owned()
-    } else {
-        format!("{:.0}", st.fps)
-    };
-    let mut parts = Vec::new();
+/// (stream::hud), as a table like a game overlay's: the frame rate on
+/// screen, the network round trip, what frame synthesis adds to it, CPU and
+/// memory; more with the detailed overlay. Under it a note from the gateway
+/// (a step down), and for a while after the picture comes, how to get to
+/// the menu. None: nothing to show.
+pub fn hud(st: &StreamStats, overlay: Overlay, menu_hint: bool, note: Option<&str>) -> Option<Hud> {
+    let mut rows = Vec::new();
     if overlay != Overlay::Off {
-        parts.push(format!("帧率 {fps}"));
-        parts.push(format!("延迟 {}", rtt(st)));
-    }
-    if overlay == Overlay::Detail && st.width != 0 {
-        parts.push(format!("{:.1} Mbps", st.mbps));
-        parts.push(format!("解码 {:.1} ms", st.decode_ms));
-        parts.push(format!("缓冲 {:.0} ms", st.buffer_ms));
-        // Lost on the way, and came but never shown.
-        parts.push(format!("丢帧 {} · 跳帧 {}", st.lost, st.skipped));
-        if let Some(share) = made(st) {
-            parts.push(format!("补帧 {share}"));
+        let fps = if st.width == 0 {
+            "--".to_owned()
+        } else {
+            format!("{:.0}", st.fps)
+        };
+        rows.push(Row::new("帧率").cell(fps, "FPS"));
+        let rtt_tone = match st.rtt_ms {
+            Some(ms) if ms >= 150.0 => HudTone::Bad,
+            Some(ms) if ms >= 80.0 => HudTone::Warn,
+            _ => HudTone::Plain,
+        };
+        let (rtt, unit) = rtt(st);
+        rows.push(Row::new("延迟").cell(rtt, unit).tone(rtt_tone));
+        let detail = overlay == Overlay::Detail && st.width != 0;
+        if detail {
+            rows.push(Row::new("码率").cell(format!("{:.1}", st.mbps), "Mbps"));
+            rows.push(
+                Row::new("解码")
+                    .cell(format!("{:.1}", st.decode_ms), "ms")
+                    .tagged("缓冲", format!("{:.0}", st.buffer_ms), "ms"),
+            );
+            // Lost on the way, and came but never shown.
+            rows.push(
+                Row::new("丢帧")
+                    .cell(st.lost.to_string(), "")
+                    .tone(if st.lost > 0 {
+                        HudTone::Warn
+                    } else {
+                        HudTone::Plain
+                    })
+                    .tagged("跳帧", st.skipped.to_string(), ""),
+            );
         }
+        if let Some(delay) = st.synth_delay_ms {
+            // What synthesis adds to the latency, first: what it's there for.
+            let mut row = Row::new("补帧").cell(format!("+{delay:.1}"), "ms");
+            if detail {
+                if let Some(share) = made(st) {
+                    row = row.tagged("占比", share, "%");
+                }
+                let make = st
+                    .synth_make_ms
+                    .map_or("--".to_owned(), |m| format!("{m:.1}"));
+                row = row.tagged("生成", make, "ms");
+            }
+            rows.push(row);
+        }
+        let cpu = st.cpu.map_or("--".to_owned(), |c| format!("{c:.0}"));
+        let app_cpu = st.app_cpu.map_or("--".to_owned(), |c| format!("{c:.0}"));
+        rows.push(
+            Row::new("CPU")
+                .cell(cpu, "%")
+                .tone(if st.cpu.is_some_and(|c| c >= 90.0) {
+                    HudTone::Warn
+                } else {
+                    HudTone::Plain
+                })
+                .tagged("本应用", app_cpu, "%"),
+        );
+        let mem = match (st.mem_used_mb, st.mem_total_mb) {
+            (Some(used), Some(total)) => format!("{:.1}/{:.0}", used / 1024.0, total / 1024.0),
+            _ => "--".to_owned(),
+        };
+        let mem_tone = match (st.mem_used_mb, st.mem_total_mb) {
+            (Some(used), Some(total)) if used >= 0.9 * total => HudTone::Warn,
+            _ => HudTone::Plain,
+        };
+        let app_mem = st.app_mem_mb.map_or("--".to_owned(), |m| format!("{m:.0}"));
+        rows.push(
+            Row::new("内存")
+                .cell(mem, "GB")
+                .tone(mem_tone)
+                .tagged("本应用", app_mem, "MB"),
+        );
     }
+    let mut notes = Vec::new();
     if let Some(n) = note {
-        parts.push(n.to_owned());
+        notes.push(n.to_owned());
     }
     if menu_hint {
-        parts.push("按 Esc 打开菜单".to_owned());
+        notes.push("按 Esc 打开菜单".to_owned());
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    (!rows.is_empty() || !notes.is_empty()).then_some(Hud { rows, notes })
 }
 
-/// Of the pictures shown, how many frame synthesis made: "3.4%", "50%".
+/// Of the pictures shown, how many percent frame synthesis made: "3.4", "50".
 fn made(st: &StreamStats) -> Option<String> {
     let pct = st.made_share? * 100.0;
-    Some(if pct < 10.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") })
+    Some(if pct < 10.0 {
+        format!("{pct:.1}")
+    } else {
+        format!("{pct:.0}")
+    })
 }
 
 /// What frame synthesis the stream got, for the menu.
@@ -73,11 +137,12 @@ fn synthesis_label(s: stream::Synthesis) -> &'static str {
     }
 }
 
-fn rtt(st: &StreamStats) -> String {
+/// The round trip and its unit.
+fn rtt(st: &StreamStats) -> (String, &'static str) {
     match st.rtt_ms {
-        None => "--".to_owned(),
-        Some(ms) if ms < 1.0 => "<1 ms".to_owned(),
-        Some(ms) => format!("{ms:.0} ms"),
+        None => ("--".to_owned(), "ms"),
+        Some(ms) if ms < 1.0 => ("<1".to_owned(), "ms"),
+        Some(ms) => (format!("{ms:.0}"), "ms"),
     }
 }
 
@@ -325,7 +390,10 @@ impl AppView {
                 st.width,
                 st.height,
                 st.fps,
-                rtt(&st),
+                {
+                    let (v, u) = rtt(&st);
+                    format!("{v} {u}")
+                },
                 st.mbps,
                 st.decode_ms,
                 st.buffer_ms,

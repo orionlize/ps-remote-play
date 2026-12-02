@@ -88,6 +88,8 @@ struct TuneArgs {
     #[arg(long)]
     cut_hist_cost: Option<f32>,
     #[arg(long)]
+    cut_hist_spike: Option<f32>,
+    #[arg(long)]
     cut_spike: Option<f32>,
     #[arg(long)]
     cut_spike_min: Option<f32>,
@@ -119,6 +121,7 @@ impl TuneArgs {
             cut_mean: self.cut_mean.unwrap_or(d.cut_mean),
             cut_hist: self.cut_hist.unwrap_or(d.cut_hist),
             cut_hist_cost: self.cut_hist_cost.unwrap_or(d.cut_hist_cost),
+            cut_hist_spike: self.cut_hist_spike.unwrap_or(d.cut_hist_spike),
             cut_spike: self.cut_spike.unwrap_or(d.cut_spike),
             cut_spike_min: self.cut_spike_min.unwrap_or(d.cut_spike_min),
             cut_bad_cost: self.cut_bad_cost.unwrap_or(d.cut_bad_cost),

@@ -31,6 +31,18 @@ pub fn fake_loss() -> f64 {
     f64::from(unsafe { sys::ps_test_fake_loss() }) / 1000.0
 }
 
+/// What the next sessions' LaunchSpec asks for as `afkTimeout` and
+/// `afkTimeoutDisconnect`; chiaki-ng always sends 100 for both.
+pub fn set_afk_timeouts(afk: u32, afk_disconnect: u32) {
+    // SAFETY: atomic stores.
+    unsafe { sys::ps_test_set_afk_timeouts(afk, afk_disconnect) }
+}
+
+pub fn afk_timeouts() -> (u32, u32) {
+    // SAFETY: atomic loads.
+    unsafe { (sys::ps_test_afk_timeout(), sys::ps_test_afk_timeout_disconnect()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,5 +59,9 @@ mod tests {
         set_fake_loss(7.0);
         assert_eq!(fake_loss(), 1.0);
         set_fake_loss(0.0);
+        assert_eq!(afk_timeouts(), (100, 100));
+        set_afk_timeouts(1, 2);
+        assert_eq!(afk_timeouts(), (1, 2));
+        set_afk_timeouts(100, 100);
     }
 }

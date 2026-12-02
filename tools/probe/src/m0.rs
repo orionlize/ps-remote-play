@@ -85,6 +85,13 @@ pub struct IdleArgs {
     common: Common,
     #[arg(long, default_value_t = 70.0)]
     minutes: f64,
+    /// What the LaunchSpec asks for as afkTimeout (chiaki-ng sends 100).
+    #[arg(long, default_value_t = 100)]
+    afk: u32,
+    /// What the LaunchSpec asks for as afkTimeoutDisconnect (chiaki-ng
+    /// sends 100).
+    #[arg(long, default_value_t = 100)]
+    afk_disconnect: u32,
 }
 
 #[derive(clap::Args)]
@@ -329,6 +336,14 @@ impl Lab {
         }
         lab.t0 = connected.expect("connected");
         println!("connected after {} ms", (lab.t0 - started).as_millis());
+        // To the home screen first: the experiments only move the selection
+        // with the d-pad, and a game left in front would take those presses.
+        // Holding PS goes home and leaves the game running in the background;
+        // ○ or ✕ would reach a game in front, so neither is pressed anywhere.
+        lab.press(Button::Ps, true);
+        lab.wait(Duration::from_millis(1500));
+        lab.press(Button::Ps, false);
+        lab.wait(Duration::from_millis(2500));
         Ok(lab)
     }
 
@@ -552,8 +567,12 @@ fn window<'a>(
 fn threshold(quiet: impl Iterator<Item = f64>) -> f64 {
     let mut v: Vec<f64> = quiet.collect();
     v.sort_by(|a, b| a.total_cmp(b));
-    let top = v.last().copied().unwrap_or(0.0);
-    (top * 3.0).max(0.5)
+    // The 95th percentile, not the top: the home screen animates now and
+    // then on its own, and one such frame must not hide every press.
+    let top = v.get(v.len() * 95 / 100).or(v.last()).copied().unwrap_or(0.0);
+    // Half a percent of the picture at least: an encoder settling after a
+    // change leaves a few tenths behind.
+    (top * 2.0).max(0.5)
 }
 
 /// How the picture moved in a window: the frames over the threshold, how
@@ -564,6 +583,8 @@ struct Motion {
     changed: usize,
     bursts: usize,
     last_change: Option<Duration>,
+    /// When each burst began, from the start of the window.
+    onsets: Vec<Duration>,
 }
 
 fn motion(frames: &[Frame], scores: &[f64], from: Instant, to: Instant, thr: f64) -> Motion {
@@ -576,6 +597,7 @@ fn motion(frames: &[Frame], scores: &[f64], from: Instant, to: Instant, thr: f64
             m.last_change = Some(f.at - from);
             if !in_burst {
                 m.bursts += 1;
+                m.onsets.push(f.at - from);
             }
             in_burst = true;
         } else {
@@ -647,14 +669,18 @@ fn latency(a: LatencyArgs) -> Result<()> {
         }
     }
     let n = lat.len();
-    let (min, max) = lat
-        .iter()
-        .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    println!(
-        "\n{n} of {} presses seen; press to first changed frame: median {:.1} ms, min {min:.1}, max {max:.1}",
-        presses.len(),
-        median(&mut lat)
-    );
+    if n == 0 {
+        println!("\n0 of {} presses seen", presses.len());
+    } else {
+        let (min, max) = lat
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        println!(
+            "\n{n} of {} presses seen; press to first changed frame: median {:.1} ms, min {min:.1}, max {max:.1}",
+            presses.len(),
+            median(&mut lat)
+        );
+    }
     if let Some(p) = ping(&closed.addr) {
         println!("ping to the console: {p}");
     }
@@ -729,12 +755,17 @@ fn hold(c: Common) -> Result<()> {
             m.bursts,
             m.last_change.map_or("-".into(), |d| format!("{:.0} ms", ms(d)))
         );
+        let onsets: Vec<String> = m.onsets.iter().map(|&d| format!("{:.0}", ms(d))).collect();
+        println!("    bursts began at (ms from the press): {}", onsets.join(" "));
     }
+    let presses: Vec<Instant> = trials.iter().map(|&(_, p)| p).collect();
     for (cut, back) in cut_at {
         let during = window(&closed.frames, &scores, cut, back).count();
+        let press = presses.iter().rev().find(|&&p| p <= cut).copied().unwrap_or(cut);
         println!(
-            "uplink cut {:.0} ms: {during} frames came in meanwhile",
-            ms(back - cut)
+            "uplink cut from {:.0} to {:.0} ms after the press: {during} frames came in meanwhile",
+            ms(cut - press),
+            ms(back - press)
         );
     }
     closed.print_quit();
@@ -810,6 +841,8 @@ fn cut(a: CutArgs) -> Result<()> {
 }
 
 fn idle(a: IdleArgs) -> Result<()> {
+    testhooks::set_afk_timeouts(a.afk, a.afk_disconnect);
+    println!("asking for afkTimeout {} and afkTimeoutDisconnect {}", a.afk, a.afk_disconnect);
     let mut lab = Lab::open(&a.common, "idle")?;
     let total = Duration::from_secs_f64(a.minutes * 60.0);
     let start = Instant::now();
@@ -1141,7 +1174,9 @@ mod tests {
         let m = motion(&frames, &scores, t, t + Duration::from_secs(1), 1.0);
         assert_eq!((m.frames, m.changed, m.bursts), (10, 3, 2));
         assert_eq!(m.last_change, Some(Duration::from_millis(80)));
-        assert!((threshold([0.1, 0.2].into_iter()) - 0.6).abs() < 1e-9);
+        assert_eq!(m.onsets, [Duration::from_millis(16), Duration::from_millis(80)]);
+        let quiet = (0..40).map(|i| if i == 7 { 9.0 } else { 0.3 + i as f64 / 1000.0 });
+        assert!((threshold(quiet) - 0.678).abs() < 1e-9);
         assert_eq!(threshold([0.01].into_iter()), 0.5);
     }
 }

@@ -29,7 +29,8 @@ layout(push_constant) uniform Params {
                        // recent average; huge when there is none yet)
     int hist_lod;     // pyramid level the histograms are taken on
     float hist_cost;  // scene change if the mean exceeds this and...
-    float hist_limit; // ...the histograms differ by more than this (sum of
+    float hist_spike; // ...this (from the recent average; 0 when there is none)
+    float hist_limit; // ...and the histograms differ by more than this (sum of
                       // absolute bin differences, 0 to 2)
 } p;
 
@@ -81,7 +82,7 @@ void main() {
         }
         float hist = float(diff) / float(max(pixels, 1u));
         bool cut = mean > p.mean_limit || mean > p.spike_limit || bad > p.bad_limit ||
-                   (mean > p.hist_cost && hist > p.hist_limit);
+                   (mean > p.hist_cost && mean > p.hist_spike && hist > p.hist_limit);
         verdict = Verdict(cut ? 1u : 0u, mean, bad, hist);
     }
 }

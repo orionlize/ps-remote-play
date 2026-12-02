@@ -275,6 +275,20 @@ impl<M: Maker> Synth<M> {
         Out::Made
     }
 
+    /// What synthesis costs the console's pictures on their way to the
+    /// screen: how much later they go out (doubling: half a period, plus
+    /// making the picture before each), and the time to make one, once one
+    /// was made.
+    pub fn cost(&self, clock: &impl Clock) -> (Duration, Option<Duration>) {
+        let delay = if self.mode == Synthesis::Double {
+            self.half(clock) + self.work
+        } else {
+            Duration::ZERO
+        };
+        let made = self.counts.between + self.counts.predicted > 0;
+        (delay, made.then_some(self.work))
+    }
+
     fn step(&self) -> f64 {
         if self.mode == Synthesis::Double { 0.5 } else { 1.0 }
     }

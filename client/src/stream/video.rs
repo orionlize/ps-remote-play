@@ -35,7 +35,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
-use super::hud::{self, Bitmap};
+use super::hud::{self, Bitmap, Hud};
 use super::jitter::JitterBuffer;
 use super::native::{Matrix, Picture};
 use super::synth::{Clock, Maker, Out, Synth, Synthesis, T1Maker};
@@ -124,7 +124,11 @@ pub struct Plane {
     want_above: AtomicBool,
     /// The HUD's text if it changed since the presenter looked; Some(None)
     /// takes the HUD down.
-    hud: Mutex<Option<Option<String>>>,
+    hud: Mutex<Option<Option<Hud>>>,
+    /// What frame synthesis costs (synth::Synth::cost), in µs: the delay,
+    /// and the time to make a picture (u64::MAX: none made yet).
+    synth_delay_us: AtomicU64,
+    synth_make_us: AtomicU64,
     ready: Condvar,
     pub stop: AtomicBool,
     /// Logical size and scale of GPUI's window content.
@@ -158,6 +162,8 @@ impl Plane {
             layer: Mutex::default(),
             want_above: AtomicBool::default(),
             hud: Mutex::default(),
+            synth_delay_us: AtomicU64::new(0),
+            synth_make_us: AtomicU64::new(u64::MAX),
             ready: Condvar::new(),
             stop: AtomicBool::default(),
             size: Mutex::default(),
@@ -244,13 +250,27 @@ impl Plane {
     }
 
     /// The numbers over the picture's top-left corner, or none.
-    pub fn set_hud(&self, text: Option<String>) {
-        *lock(&self.hud) = Some(text);
+    pub fn set_hud(&self, hud: Option<Hud>) {
+        *lock(&self.hud) = Some(hud);
         self.ready.notify_all();
     }
 
-    fn take_hud(&self) -> Option<Option<String>> {
+    fn take_hud(&self) -> Option<Option<Hud>> {
         lock(&self.hud).take()
+    }
+
+    /// What frame synthesis costs: how much later the console's pictures go
+    /// out, and the time to make one, once one was made.
+    pub fn synth_cost(&self) -> (Duration, Option<Duration>) {
+        let delay = Duration::from_micros(self.synth_delay_us.load(Ordering::Relaxed));
+        let make = self.synth_make_us.load(Ordering::Relaxed);
+        (delay, (make != u64::MAX).then(|| Duration::from_micros(make)))
+    }
+
+    fn set_synth_cost(&self, (delay, make): (Duration, Option<Duration>)) {
+        self.synth_delay_us.store(delay.as_micros() as u64, Ordering::Relaxed);
+        let make = make.map_or(u64::MAX, |m| m.as_micros() as u64);
+        self.synth_make_us.store(make, Ordering::Relaxed);
     }
 
     /// Over GPUI (playing) or under it (GPUI's menu shows). Called while
@@ -1229,7 +1249,7 @@ impl Gpu {
         let started = std::time::Instant::now();
         let mut painter = hud::Painter::new();
         log::debug!("HUD fonts read in {:?}", started.elapsed());
-        let mut hud_text: Option<String> = None;
+        let mut hud_now: Option<Hud> = None;
         let mut repaint = false;
         // T1 too: its device and pipelines, and its images when the size is
         // known.
@@ -1268,19 +1288,20 @@ impl Gpu {
                 redraw = true;
                 repaint = true;
             }
-            if let Some(text) = plane.take_hud()
-                && text != hud_text
+            if let Some(hud) = plane.take_hud()
+                && hud != hud_now
             {
-                hud_text = text;
+                hud_now = hud;
                 repaint = true;
             }
             if repaint && let Some((_, _, scale)) = current {
                 repaint = false;
-                self.hud_pending = Some(hud_text.as_deref().map(|t| painter.paint(t, scale)));
+                self.hud_pending = Some(hud_now.as_ref().map(|h| painter.paint(h, scale)));
                 redraw = true;
             }
             // No size yet: nothing to show on.
             let out = next_picture(plane, &mut synth, self.chain.is_some());
+            plane.set_synth_cost(synth.cost(plane));
             if self.chain.is_none() {
                 continue;
             }
