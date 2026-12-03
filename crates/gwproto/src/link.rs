@@ -540,6 +540,7 @@ fn run(shared: Arc<Shared>, cfg: LinkConfig, handler: Box<dyn LinkHandler>) {
     rx.handler.state(LinkState::Connecting);
     let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ u64::from(cfg.token[0]));
     let mut delayed: BinaryHeap<Reverse<(Instant, u64, Vec<u8>)>> = BinaryHeap::new();
+    let mut replied_from: Option<SocketAddr> = None;
     let mut order = 0u64;
     let mut buf = vec![0u8; 2048];
     let mut next_hello = Instant::now();
@@ -565,7 +566,15 @@ fn run(shared: Arc<Shared>, cfg: LinkConfig, handler: Box<dyn LinkHandler>) {
             .max(Duration::from_micros(500));
         let _ = shared.sock.set_read_timeout(Some(wait));
         match shared.sock.recv_from(&mut buf) {
-            Ok((n, from)) if from == cfg.gateway => {
+            // The gateway may answer from another of its addresses: reached
+            // on a LAN address through a Tailscale subnet route, it replies
+            // from its tailnet address. The session check in `handle` is
+            // what keeps strangers out.
+            Ok((n, from)) if from.port() == cfg.gateway.port() => {
+                if from != cfg.gateway && replied_from != Some(from) {
+                    log::info!(target: "gwlink", "the gateway answers from {from}");
+                    replied_from = Some(from);
+                }
                 let now = Instant::now();
                 if cfg.impair.is_none() {
                     rx.handle(&buf[..n], now);
