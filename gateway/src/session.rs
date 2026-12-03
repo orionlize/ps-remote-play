@@ -1148,14 +1148,21 @@ impl Session {
                 {
                     self.saved_pin_tried = true;
                     log::info!("{}: giving the saved login passcode", self.mac);
-                    events::info(Some(&self.mac), "PS5 要登录密码，用网关记住的那个解锁".into());
+                    events::info(
+                        Some(&self.mac),
+                        "PS5 要登录密码，用网关记住的那个解锁".into(),
+                    );
                     s.set_login_pin(pin);
                     return;
                 }
                 log::info!(
                     "{}: the console wants the login passcode{}",
                     self.mac,
-                    if incorrect { " (the last one was wrong)" } else { "" }
+                    if incorrect {
+                        " (the last one was wrong)"
+                    } else {
+                        ""
+                    }
                 );
                 events::info(
                     Some(&self.mac),
