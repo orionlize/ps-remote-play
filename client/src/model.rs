@@ -88,6 +88,8 @@ pub struct Host {
     /// `None` for a console whose discovery reply had no host ID.
     pub mac: Option<String>,
     pub name: String,
+    /// The user's note on a paired console (备注).
+    pub note: Option<String>,
     pub addr: String,
     pub power: Power,
     pub paired: bool,
@@ -232,22 +234,6 @@ impl Interp {
             Interp::Double => SynthMode::Double,
             Interp::Lowlat => SynthMode::Lowlat,
             Interp::Off => SynthMode::Off,
-        }
-    }
-
-    /// What the mode does on this screen, for the host card.
-    pub fn effect(self, display_hz: u32, fps: u32) -> String {
-        let doubles = display_hz >= fps * 2;
-        match self {
-            Interp::Auto if doubles => {
-                format!("屏幕 {display_hz} Hz：网络好且耗时 ≤ 5 ms 时倍帧，弱网切低延迟倍帧")
-            }
-            Interp::Auto => format!("屏幕 {display_hz} Hz：只在缺帧时补偿，+0 ms"),
-            Interp::Double if doubles => "每两帧插一帧，约 +8 ms 起".into(),
-            Interp::Double => format!("屏幕 {display_hz} Hz 不够倍帧，只在缺帧时补偿"),
-            Interp::Lowlat if doubles => "每两帧插一帧（来不及时预测），+0 ms".into(),
-            Interp::Lowlat => format!("屏幕 {display_hz} Hz 不够倍帧，只在缺帧时补偿"),
-            Interp::Off => "缺帧时重复上一帧，+0 ms".into(),
         }
     }
 }
@@ -473,6 +459,8 @@ pub struct Registered {
     pub addr: Option<String>,
     /// The console user's login passcode, if remembered here.
     pub login_pin: Option<String>,
+    /// The user's note on it (备注).
+    pub note: Option<String>,
 }
 
 /// A console that answered discovery.
@@ -545,7 +533,9 @@ pub fn merge_hosts(
         } else {
             r.name.clone()
         };
-        hosts.push(carry(prev, r.mac.clone().into(), name, addr, power, true));
+        let mut h = carry(prev, r.mac.clone().into(), name, addr, power, true);
+        h.note = r.note.clone();
+        hosts.push(h);
     }
     for f in found.unwrap_or_default() {
         let paired = registered
@@ -578,6 +568,7 @@ fn carry(
     Host {
         mac,
         name,
+        note: None,
         addr,
         power,
         paired,
@@ -597,7 +588,12 @@ pub fn offer_local(hosts: &mut Vec<Host>, local: &[Registered]) {
             .iter_mut()
             .find(|h| h.mac.as_deref() == Some(r.mac.as_str()))
         {
-            Some(h) => h.local_pairing = !h.paired,
+            Some(h) => {
+                h.local_pairing = !h.paired;
+                if h.local_pairing {
+                    h.note = r.note.clone();
+                }
+            }
             None => {
                 let name = if r.name.is_empty() {
                     "PS5".to_owned()
@@ -607,6 +603,7 @@ pub fn offer_local(hosts: &mut Vec<Host>, local: &[Registered]) {
                 let addr = r.addr.clone().unwrap_or_default();
                 let mut h = carry(None, Some(r.mac.clone()), name, addr, Power::Offline, false);
                 h.local_pairing = true;
+                h.note = r.note.clone();
                 hosts.push(h);
             }
         }
@@ -696,6 +693,7 @@ pub fn from_gateway(consoles: &[gwproto::api::ConsoleInfo]) -> (Vec<Registered>,
             addr: c.addr.clone(),
             // The gateway keeps its own and gives it when asked.
             login_pin: None,
+            note: c.note.clone(),
         })
         .collect();
     let found = consoles
@@ -1461,6 +1459,7 @@ mod tests {
 
     fn reg(mac: &str, name: &str, addr: &str) -> Registered {
         Registered {
+            note: None,
             mac: mac.into(),
             name: name.into(),
             addr: Some(addr.into()),

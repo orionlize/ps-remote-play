@@ -33,12 +33,22 @@ pub trait Backend: Send + Sync + 'static {
     fn pairing(&self, mac: &str) -> Result<api::Pairing>;
     /// Deletes a pairing.
     fn forget(&self, mac: &str) -> Result<()>;
+    /// Changes a paired console's name and note (备注); None keeps what
+    /// it has, an empty note removes it.
+    fn edit(&self, mac: &str, name: Option<&str>, note: Option<&str>) -> Result<()>;
     /// Remembers the console user's login passcode with its pairing, or
     /// forgets it (`None`).
     fn remember_login_pin(&self, mac: &str, pin: Option<&str>) -> Result<()>;
     /// The consoles that answer on the home network, paired or not.
     fn discover(&self, registered: &[Registered]) -> Result<Vec<Found>>;
-    fn register(&self, addr: &str, account: [u8; 8], pin: u32) -> Result<Registered, PairError>;
+    /// Pairs with the console at `addr`, called `name` when given.
+    fn register(
+        &self,
+        addr: &str,
+        account: [u8; 8],
+        pin: u32,
+        name: Option<&str>,
+    ) -> Result<Registered, PairError>;
     /// Whose PSN sign-in `code` is (from the address Sony's page ends on).
     fn psn_account(&self, code: &str) -> Result<psn::Account, psn::Error>;
     /// Wakes the console and waits until it is ready, or `WAKE_TIMEOUT`.
@@ -241,6 +251,7 @@ fn registered_from(saved: &store::Saved) -> Registered {
         name: saved.host.server_nickname.clone(),
         addr: saved.addr.clone(),
         login_pin: saved.login_pin.clone(),
+        note: saved.note.clone(),
     }
 }
 
@@ -255,6 +266,10 @@ impl Backend for Local {
 
     fn forget(&self, mac: &str) -> Result<()> {
         store::forget(mac).map(|_| ())
+    }
+
+    fn edit(&self, mac: &str, name: Option<&str>, note: Option<&str>) -> Result<()> {
+        store::edit(mac, name, note)
     }
 
     fn remember_login_pin(&self, mac: &str, pin: Option<&str>) -> Result<()> {
@@ -444,24 +459,34 @@ impl Backend for Local {
         Ok(all)
     }
 
-    fn register(&self, addr: &str, account: [u8; 8], pin: u32) -> Result<Registered, PairError> {
+    fn register(
+        &self,
+        addr: &str,
+        account: [u8; 8],
+        pin: u32,
+        name: Option<&str>,
+    ) -> Result<Registered, PairError> {
         let request = RegistRequest {
             host: addr.to_owned(),
             ps5: true,
             psn_account_id: account,
             pin,
         };
-        let host = match regist::register(&request, self.log.clone(), REGIST_TIMEOUT) {
+        let mut host = match regist::register(&request, self.log.clone(), REGIST_TIMEOUT) {
             Ok(host) => host,
             Err(RegistError::Failed) => return Err(PairError::Rejected),
             Err(RegistError::TimedOut) => return Err(PairError::NoAnswer),
             Err(e) => return Err(PairError::Other(e.to_string())),
         };
+        if let Some(name) = name {
+            host.server_nickname = name.to_owned();
+        }
         let path = store::save(&host, addr).map_err(|e| PairError::Other(format!("{e:#}")))?;
         let saved = store::Saved {
             host,
             addr: Some(addr.to_owned()),
             login_pin: None,
+            note: None,
             path,
         };
         Ok(registered_from(&saved))
@@ -1069,12 +1094,14 @@ pub fn gw_register(
     addr: &str,
     account: [u8; 8],
     pin: u32,
+    name: Option<&str>,
 ) -> Result<Registered, PairError> {
     let req = Request::Register {
         addr: addr.into(),
         // The numeric form: the same 8 bytes, little-endian.
         account_id: u64::from_le_bytes(account).to_string(),
         pin: format!("{pin:08}"),
+        name: name.map(str::to_owned),
     };
     match b.gateway_call(gateway, &req, GATEWAY_PAIR_TIMEOUT) {
         Ok(Response::Registered { mac, name }) => Ok(Registered {
@@ -1082,6 +1109,7 @@ pub fn gw_register(
             name,
             addr: Some(addr.into()),
             login_pin: None,
+            note: None,
         }),
         Ok(Response::Error {
             code: ErrorCode::Rejected,
@@ -1112,6 +1140,7 @@ pub fn gw_import(b: &dyn Backend, gateway: &str, mac: &str) -> Result<Option<Reg
             addr,
             // The gateway keeps it and gives it when asked.
             login_pin: None,
+            note: None,
         })),
         Response::Error {
             code: ErrorCode::AlreadyPaired,

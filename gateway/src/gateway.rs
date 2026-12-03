@@ -111,7 +111,8 @@ impl Gateway {
                 addr,
                 account_id,
                 pin,
-            } => self.register(&addr, &account_id, &pin),
+                name,
+            } => self.register(&addr, &account_id, &pin, name.as_deref()),
             Request::Import { pairing, replace } => self.import(&pairing, replace),
             Request::Forget { mac } => match normalize(&mac) {
                 Ok(mac) => match self.directory.store.forget(&mac) {
@@ -122,6 +123,33 @@ impl Gateway {
                     Ok(false) => error(ErrorCode::NotFound, "not paired"),
                     Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
                 },
+                Err(r) => r,
+            },
+            Request::Edit { mac, name, note } => match normalize(&mac) {
+                Ok(mac) => {
+                    if name
+                        .as_deref()
+                        .is_some_and(|n| consoles::console_name(n).is_none())
+                    {
+                        return error(ErrorCode::BadRequest, "name: empty");
+                    }
+                    if self.directory.store.load(&mac).is_err() {
+                        return error(ErrorCode::NotPaired, "not paired with this gateway");
+                    }
+                    match self
+                        .directory
+                        .store
+                        .edit(&mac, name.as_deref(), note.as_deref())
+                    {
+                        Ok(()) => {
+                            if let Some(name) = name.as_deref().and_then(consoles::console_name) {
+                                events::info(Some(&mac), format!("改名为 {name}"));
+                            }
+                            Response::Ok
+                        }
+                        Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
+                    }
+                }
                 Err(r) => r,
             },
             Request::LoginPin { mac, pin } => match normalize(&mac) {
@@ -202,6 +230,7 @@ impl Gateway {
             let seen = self.directory.seen(&mac);
             out.push(ConsoleInfo {
                 name: s.host.server_nickname.clone(),
+                note: s.note.clone(),
                 addr: self.directory.addr(&mac, s.addr.as_deref()),
                 state: match seen.as_ref().map(|s| s.host.state) {
                     Some(HostState::Ready) => PowerState::Ready,
@@ -221,6 +250,7 @@ impl Gateway {
             }
             out.push(ConsoleInfo {
                 name: seen.host.name.clone().unwrap_or_else(|| mac.clone()),
+                note: None,
                 addr: seen.host.addr.clone(),
                 state: if seen.host.state == HostState::Ready {
                     PowerState::Ready
@@ -237,6 +267,7 @@ impl Gateway {
             out.push(ConsoleInfo {
                 mac: FAKE_MAC.into(),
                 name: "FAKE-PS5".into(),
+                note: None,
                 addr: Some("127.0.0.1".into()),
                 state: PowerState::Ready,
                 paired: true,
@@ -290,7 +321,7 @@ impl Gateway {
         }
     }
 
-    fn register(&self, addr: &str, account_id: &str, pin: &str) -> Response {
+    fn register(&self, addr: &str, account_id: &str, pin: &str, name: Option<&str>) -> Response {
         let Some(psn_account_id) = consoles::parse_account_id(account_id) else {
             return error(
                 ErrorCode::BadRequest,
@@ -308,16 +339,21 @@ impl Gateway {
         };
         log::info!("registering with {addr}");
         match regist::register(&request, self.log.clone(), Duration::from_secs(10)) {
-            Ok(host) => match self.directory.store.save(&host, addr) {
-                Ok(_) => {
-                    events::info(Some(&host.mac_hex()), format!("配对完成，在 {addr}"));
-                    Response::Registered {
-                        mac: host.mac_hex(),
-                        name: host.server_nickname.clone(),
-                    }
+            Ok(mut host) => {
+                if let Some(name) = name.and_then(consoles::console_name) {
+                    host.server_nickname = name;
                 }
-                Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
-            },
+                match self.directory.store.save(&host, addr) {
+                    Ok(_) => {
+                        events::info(Some(&host.mac_hex()), format!("配对完成，在 {addr}"));
+                        Response::Registered {
+                            mac: host.mac_hex(),
+                            name: host.server_nickname.clone(),
+                        }
+                    }
+                    Err(e) => error(ErrorCode::Internal, format!("{e:#}")),
+                }
+            }
             Err(RegistError::Failed) => {
                 events::warn(None, format!("和 {addr} 配对被拒绝：PIN 或账号 ID 不对"));
                 error(

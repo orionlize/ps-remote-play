@@ -1,263 +1,340 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! 主机: the gateway, a big card for the first paired console, and a row
-//! for each other console paired or found on the home network. Artboard
-//! "Main".
+//! 主机: a card for each PS5 added (paired here, or through the gateway),
+//! then 添加主机; with none, 添加主机 alone in the middle. Artboards
+//! "主机 / 卡片（无侧边栏）" and "主机 / 空状态".
 
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*,
-    px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 use gpui_component::{Disableable as _, IconName, h_flex, v_flex};
 
-use crate::app::{AppView, Page, Screen};
+use crate::app::{AppView, PAGE_GUTTER, PAGE_MAX, Page, Screen};
 use crate::model::*;
 use crate::theme as t;
-use crate::ui::{self, Rich, Tone};
+use crate::ui::{self, Tone};
 
-const OFFLINE_HINT: &str = "在局域网里没找到它。确认 PS5 已通电、和这台电脑在同一个局域网里；在待机状态下唤醒，需要在 PS5 上打开「设定 → 系统 → 省电 → 待机模式中可使用的功能」里的「与互联网保持连接」和「启动可通过网络打开PS5」。";
+/// The narrowest a host card gets before the grid drops a column.
+const CARD_MIN: f32 = 300.;
+const GRID_GAP: f32 = 20.;
+/// Cards grow to fill the window up to this many columns.
+const MAX_COLS: u16 = 4;
 
 impl AppView {
-    pub fn render_hosts(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The consoles that get a card: paired where streams go from (here,
+    /// or the gateway), and through a gateway this computer's own pairings
+    /// it has not got yet.
+    pub fn added_hosts(&self) -> Vec<usize> {
+        (0..self.hosts.len())
+            .filter(|&ix| self.hosts[ix].paired || self.hosts[ix].local_pairing)
+            .collect()
+    }
+
+    pub fn render_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let added = self.added_hosts();
+        let banners = self.host_banners(cx);
+        if added.is_empty() {
+            return self.render_no_hosts(banners, cx);
+        }
+
         let gw = self.gateway.as_ref();
         let rediscovering = self.busy.rediscover;
+        let preset = if self.settings.is_customized() {
+            format!("{}（已微调）", self.settings.preset.label())
+        } else {
+            self.settings.preset.label().to_owned()
+        };
+        let mut summary = format!(
+            "串流设置：{preset}，{}，补帧{}",
+            self.settings.quality_summary(),
+            self.settings.interp.label()
+        );
+        if let Some(Some(pad)) = self.env.as_ref().map(|e| e.controller.as_ref()) {
+            summary.push_str(&format!("，手柄 {pad}"));
+        }
+        let recommend = gw.filter(|gw| gw.path != PathKind::Lan).map(|gw| {
+            let (profile, hint) = recommended(Some(gw));
+            ui::small(format!("推荐档位：{profile}（{hint}）"))
+        });
         let header = h_flex()
             .flex_wrap()
             .items_end()
             .gap_x(px(16.))
             .gap_y(px(12.))
-            .mb(px(8.))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w(px(300.))
-                    .child(ui::page_title("主机"))
+                    .gap(px(4.))
                     .child(
-                        ui::muted(match gw {
-                            Some(gw) => format!("网关 {} 在家里局域网发现的 PS5", gw.name),
-                            None => "这台电脑配对过的 PS5，和在局域网里发现的 PS5".to_owned(),
-                        })
-                        .mt(px(4.)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        ui::secondary_button(
-                            "rediscover",
-                            if rediscovering {
-                                "正在发现…"
-                            } else {
-                                "重新发现"
-                            },
-                        )
-                        .icon(IconName::RefreshCw)
-                        .loading(rediscovering)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.rediscover(true, window, cx)),
-                        ),
+                        div()
+                            .text_size(px(22.))
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("我的主机"),
                     )
                     .child(
-                        ui::secondary_button("pair-new", "配对新主机")
-                            .icon(IconName::Plus)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_pair(None, window, cx)),
+                        h_flex()
+                            .flex_wrap()
+                            .gap_x(px(8.))
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(t::muted())
+                            .child(summary)
+                            .child(
+                                ui::link("change-profile", "去设置更改").on_click(cx.listener(
+                                    |this, _, _, cx| this.go(Screen::Main(Page::Settings), cx),
+                                )),
                             ),
-                    ),
+                    )
+                    .children(recommend),
+            )
+            .child(
+                ui::secondary_button(
+                    "rediscover",
+                    if rediscovering {
+                        "正在发现…"
+                    } else {
+                        "重新发现"
+                    },
+                )
+                .icon(IconName::RefreshCw)
+                .loading(rediscovering)
+                .on_click(cx.listener(|this, _, window, cx| this.rediscover(true, window, cx))),
             );
 
-        let mut body = v_flex().gap(px(16.)).child(header);
-        if self.powersave().is_some() {
-            body = body.child(ui::banner(
-                Tone::Warn,
-                Some("Wi-Fi 省电模式已开启"),
-                " · 网卡会间歇休眠，串流时出现规律性卡顿。",
-                Some(
-                    ui::warn_button("wifi-fix", "查看关闭方法")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.go(Screen::Main(Page::Diagnostics), cx)
-                        }))
-                        .into_any_element(),
-                ),
-            ));
+        // As many columns as fit.
+        let width = f32::from(window.viewport_size().width) - 2. * PAGE_GUTTER;
+        let cols =
+            (((width.min(PAGE_MAX) + GRID_GAP) / (CARD_MIN + GRID_GAP)) as u16).clamp(1, MAX_COLS);
+        let mut grid = div().grid().grid_cols(cols).gap(px(GRID_GAP));
+        for ix in added {
+            grid = grid.child(self.host_card(ix, cx));
         }
-        if gw.is_some_and(|gw| gw.path == PathKind::Derp) {
-            body = body.child(ui::banner(
-                Tone::Warn,
-                Some("经 DERP 中继连接网关（TCP）"),
-                " · 丢包时画面会明显卡顿。已按保守档位推荐；部署国内 Peer Relay 能改善。",
-                Some(
-                    ui::warn_button("derp-guide", "部署指南")
-                        .on_click(cx.listener(|this, _, _, cx| this.open_relay_guide(cx)))
-                        .into_any_element(),
-                ),
-            ));
-        }
-        body = body.child(self.gateway_card(gw, cx));
+        grid = grid.child(
+            v_flex()
+                .debug_selector(|| "pair-new".into())
+                .id("pair-new")
+                .min_h(px(280.))
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .rounded(px(14.))
+                .border_1()
+                .border_dashed()
+                .border_color(t::field_line())
+                .cursor_pointer()
+                .hover(|s| s.bg(t::card()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(48.))
+                        .rounded_full()
+                        .bg(t::raised())
+                        .child(ui::icon(IconName::Plus, 22., t::text())),
+                )
+                .child(div().font_weight(FontWeight::MEDIUM).child("添加主机"))
+                .child(ui::caption("配对一台 PS5，每台只需一次"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_pair(None, window, cx))),
+        );
 
-        let primary = self.primary_host();
-        let (title, hint) = match gw {
+        let body = v_flex()
+            .gap(px(24.))
+            .child(header)
+            .children(banners)
+            .child(grid);
+        Self::page_body(body)
+    }
+
+    /// No PS5 added yet: 添加主机 in the middle of the page.
+    fn render_no_hosts(&self, banners: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let (title, hint) = match &self.gateway {
             None => (
-                "还没有配对的主机",
+                "添加你的第一台 PS5",
                 "每台 PS5 配对一次，以后就能从这里唤醒和连接。配对时 PS5 要开着，和这台电脑在同一个局域网里。",
-            ),
-            Some(_) if self.hosts.iter().any(|h| h.local_pairing) => (
-                "网关还没有配对的主机",
-                "这台电脑配对过的 PS5 连上网关就会自动同步过去，不用在 PS5 上再输一次 PIN；没同步成的点下面的「同步到网关」再试。",
             ),
             Some(_) => (
                 "网关还没有配对的主机",
                 "每台 PS5 经网关配对一次，以后在外面也能唤醒和连接。配对时 PS5 要开着，和网关在同一个局域网里。",
             ),
         };
-        body = match primary {
-            Some(ix) => body.child(self.host_card(ix, gw, cx)),
-            None => body.child(
-                ui::card()
-                    .gap(px(12.))
-                    .p(px(24.))
-                    .child(ui::section_title(title))
-                    .child(ui::muted(hint))
-                    .child(h_flex().child(
-                        ui::primary_button("pair-first", "配对新主机").on_click(
-                            cx.listener(|this, _, window, cx| this.open_pair(None, window, cx)),
-                        ),
-                    )),
-            ),
-        };
-        for ix in (0..self.hosts.len()).filter(|&ix| Some(ix) != primary) {
-            body = body.child(self.host_row(ix, cx));
-        }
-        Self::page_body(960., body)
-    }
-
-    fn gateway_card(&self, gw: Option<&Gateway>, cx: &mut Context<Self>) -> AnyElement {
-        if let (None, Some((addr, why))) = (gw, &self.gateway_down) {
-            let retrying = self.busy.gateway;
-            let addr = addr.clone();
-            return ui::card()
-                .debug_selector(|| "gateway-down".into())
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(16.))
-                .gap_y(px(12.))
-                .px(px(20.))
-                .py(px(16.))
-                .child(ui::icon_tile(gpui_kit_assets::IconName::Server, 40., t::warn()))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(260.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!("网关 {addr} 连不上")),
-                        )
-                        .child(ui::small(format!(
-                            "{why}。下面先列出这台电脑在局域网里找到的 PS5；在外面要等网关连上才能串流。"
-                        ))),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(
-                            ui::secondary_button("gateway-retry", if retrying { "正在连接…" } else { "重试" })
-                                .loading(retrying)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.connect_gateway(addr.clone(), false, window, cx)
-                                })),
-                        )
-                        .child(
-                            ui::secondary_button("open-gateway", "切换网关")
-                                .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx))),
-                        ),
-                )
-                .into_any_element();
-        }
-        let Some(gw) = gw else {
-            return ui::card()
-                .debug_selector(|| "gateway-empty".into())
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(16.))
-                .gap_y(px(12.))
-                .px(px(20.))
-                .py(px(16.))
-                .child(ui::icon_tile(gpui_kit_assets::IconName::Server, 40., t::subtle()))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(260.))
-                        .child(div().font_weight(FontWeight::MEDIUM).child("还没连接网关"))
-                        .child(ui::small(
-                            "现在只能在家里用：这台电脑直接在局域网里找 PS5、唤醒它。在外面串流要先连上家里的网关。",
-                        )),
-                )
-                .child(
-                    ui::secondary_button("open-gateway", "连接网关")
-                        .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx))),
-                )
-                .into_any_element();
-        };
-        ui::card()
-            .flex_row()
-            .flex_wrap()
+        let found = self.pair_candidates().len();
+        let found = (found > 0).then(|| {
+            ui::caption(match &self.gateway {
+                None => format!("局域网里发现了 {found} 台还没配对的 PS5"),
+                Some(gw) => format!("网关 {} 在局域网里发现了 {found} 台还没配对的 PS5", gw.name),
+            })
+            .text_color(t::subtle())
+        });
+        let center = v_flex()
+            .max_w(px(440.))
             .items_center()
-            .gap_x(px(32.))
-            .gap_y(px(12.))
-            .px(px(20.))
-            .py(px(16.))
+            .gap(px(20.))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w(px(260.))
-                    .gap(px(12.))
-                    .child(ui::icon_tile(
-                        gpui_kit_assets::IconName::Server,
-                        40.,
-                        t::muted(),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(96.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(t::selected_line())
+                    .bg(linear_gradient(
+                        160.,
+                        linear_color_stop(t::selected(), 0.),
+                        linear_color_stop(t::sidebar(), 1.),
                     ))
+                    .child(ui::icon(
+                        gpui_kit_assets::IconName::Gamepad2,
+                        48.,
+                        t::accent_text(),
+                    )),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(8.))
                     .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!("网关 {}", gw.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
-                                    .text_color(t::muted())
-                                    .child(format!(
-                                        "{} · 断开后保持会话 {} 分钟",
-                                        gw.address, self.settings.keep_minutes
-                                    )),
-                            ),
+                        div()
+                            .text_size(px(34.))
+                            .line_height(px(41.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_center()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(24.))
+                            .text_color(t::muted())
+                            .text_center()
+                            .child(hint),
                     ),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_x(px(32.))
-                    .gap_y(px(8.))
-                    .child(ui::stat("线路", gw.path.label(), Self::path_color(gw.path)))
-                    .child(ui::stat(
-                        "往返延迟",
-                        gw.rtt_ms.map_or("--".to_owned(), |ms| format!("{ms} ms")),
-                        t::text(),
-                    ))
-                    .child(ui::stat("网关版本", gw.version.clone(), t::text())),
+                div().mt(px(8.)).debug_selector(|| "pair-new".into()).child(
+                    ui::primary_button("pair-first", "添加主机")
+                        .icon(IconName::Plus)
+                        .h(px(48.))
+                        .px(px(32.))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_pair(None, window, cx)),
+                        ),
+                ),
             )
+            .children(found);
+        v_flex()
+            .size_full()
+            .when(!banners.is_empty(), |d| {
+                d.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(12.))
+                        .px(px(PAGE_GUTTER))
+                        .pt(px(24.))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(PAGE_MAX))
+                                .mx_auto()
+                                .gap(px(12.))
+                                .children(banners),
+                        ),
+                )
+            })
             .child(
-                ui::link("switch-gateway", "切换网关")
-                    .text_size(px(13.))
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx))),
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(40.))
+                    .child(center),
             )
             .into_any_element()
+    }
+
+    /// Wi-Fi power saving, a DERP path, a gateway that does not answer.
+    fn host_banners(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut banners = Vec::new();
+        if let (None, Some((addr, why))) = (&self.gateway, &self.gateway_down) {
+            let retrying = self.busy.gateway;
+            let addr = addr.clone();
+            banners.push(
+                ui::banner(
+                    Tone::Warn,
+                    Some(&format!("网关 {addr} 连不上")),
+                    &format!(
+                        " · {why}。先列出这台电脑在局域网里找到的 PS5；在外面要等网关连上才能串流。"
+                    ),
+                    Some(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                ui::warn_button(
+                                    "gateway-retry",
+                                    if retrying {
+                                        "正在连接…"
+                                    } else {
+                                        "重试"
+                                    },
+                                )
+                                .loading(retrying)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.connect_gateway(addr.clone(), false, window, cx)
+                                    },
+                                )),
+                            )
+                            .child(ui::warn_button("gateway-down-switch", "切换网关").on_click(
+                                cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx)),
+                            ))
+                            .into_any_element(),
+                    ),
+                )
+                .debug_selector(|| "gateway-down".into())
+                .into_any_element(),
+            );
+        }
+        if self.powersave().is_some() {
+            banners.push(
+                ui::banner(
+                    Tone::Warn,
+                    Some("Wi-Fi 省电模式已开启"),
+                    " · 网卡会间歇休眠，串流时出现规律性卡顿。",
+                    Some(
+                        ui::warn_button("wifi-fix", "查看关闭方法")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go(Screen::Main(Page::Diagnostics), cx)
+                            }))
+                            .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        if self
+            .gateway
+            .as_ref()
+            .is_some_and(|gw| gw.path == PathKind::Derp)
+        {
+            banners.push(
+                ui::banner(
+                    Tone::Warn,
+                    Some("经 DERP 中继连接网关（TCP）"),
+                    " · 丢包时画面会明显卡顿。已按保守档位推荐；部署国内 Peer Relay 能改善。",
+                    Some(
+                        ui::warn_button("derp-guide", "部署指南")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_relay_guide(cx)))
+                            .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        banners
     }
 
     fn host_state(&self, ix: usize) -> (String, gpui::Hsla, gpui::Hsla) {
@@ -280,22 +357,40 @@ impl AppView {
         (label.into(), fg, bg)
     }
 
-    /// The buttons for a paired console, by its state.
-    fn host_actions(&self, ix: usize, size: f32, cx: &mut Context<Self>) -> gpui::Div {
+    /// The buttons along a card's foot, by the console's state; the last
+    /// one takes the rest of the row.
+    fn host_actions(&self, ix: usize, cx: &mut Context<Self>) -> gpui::Div {
         let h = &self.hosts[ix];
         let waking = self.busy.waking == Some(ix);
         let secondary = |id: (&'static str, usize), label: &'static str| {
-            ui::secondary_button(id, label).h(px(size)).px(px(16.))
+            ui::secondary_button(id, label).h(px(40.)).px(px(16.))
         };
-        let primary = |id: (&'static str, usize), label: &'static str| {
-            ui::primary_button(id, label).h(px(size))
-        };
+        let primary =
+            |id: (&'static str, usize), label: &'static str| ui::primary_button(id, label).flex_1();
         let connect = cx.listener(move |this, _, window, cx| this.start_connect(ix, window, cx));
-        let actions = h_flex().flex_wrap().items_center().gap(px(8.)).child(
-            ui::icon_button(("forget", ix), gpui_kit_assets::IconName::Trash, "删除配对")
-                .size(px(size))
-                .on_click(cx.listener(move |this, _, window, cx| this.open_forget(ix, window, cx))),
-        );
+        let actions = h_flex().items_center().gap(px(8.));
+        if !h.paired {
+            // Through a gateway, a pairing only this computer has.
+            let this_one = self.busy.syncing.is_some() && self.busy.syncing == h.mac;
+            return actions.child(
+                ui::secondary_button(
+                    ("sync-host", ix),
+                    if this_one {
+                        "正在同步…"
+                    } else {
+                        "同步到网关"
+                    },
+                )
+                .flex_1()
+                .h(px(40.))
+                .loading(this_one)
+                .disabled(self.busy.syncing.is_some() && !this_one)
+                .tooltip("把这台电脑上的配对交给网关保存，网关不用再和 PS5 配对一次")
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.sync_pairing(ix, window, cx)),
+                ),
+            );
+        }
         if h.in_use_by.is_some() {
             return actions.child(primary(("takeover", ix), "接管").on_click(
                 cx.listener(move |this, _, window, cx| this.open_takeover(ix, window, cx)),
@@ -354,220 +449,134 @@ impl AppView {
         }
     }
 
-    fn host_card(
-        &self,
-        ix: usize,
-        gw: Option<&Gateway>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// One PS5: its state and delete over a picture band, then its name,
+    /// one line on where it stands, and what can be done.
+    fn host_card(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let h = &self.hosts[ix];
         let (label, fg, bg) = self.host_state(ix);
-        let mut meta = if h.addr.is_empty() {
-            "已配对".to_owned()
+        let now = crate::app::now(cx);
+        let meta = if !h.paired {
+            "这台电脑配对过，网关还没有".to_owned()
+        } else if let Some(other) = &h.in_use_by {
+            format!("「{}」正在串流它，接管后那边会结束", other.device)
+        } else if let Some(until) = h.kept_until {
+            format!(
+                "网关还保留着上次的会话，剩余 {}",
+                mm_ss(remaining(until, now))
+            )
+        } else if h.power == Power::Offline {
+            "没找到它：确认 PS5 通电、在同一个局域网里".to_owned()
         } else {
-            format!("{} · 已配对", h.addr)
+            match (&h.addr, &h.last_stream) {
+                (a, Some(last)) if !a.is_empty() => format!("{a}，上次串流 {last}"),
+                (a, None) if !a.is_empty() => a.clone(),
+                (_, Some(last)) => format!("上次串流 {last}"),
+                _ => "已配对".to_owned(),
+            }
         };
-        if let Some(last) = &h.last_stream {
-            meta.push_str(&format!(" · 上次串流：{last}"));
-        }
-        let header = h_flex()
-            .flex_wrap()
-            .items_start()
-            .gap(px(16.))
-            .child(ui::icon_tile(
+        let dim = h.power == Power::Offline && h.paired;
+        let hero = div()
+            .relative()
+            .h(px(132.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(linear_gradient(
+                160.,
+                linear_color_stop(if dim { t::raised() } else { t::selected() }, 0.),
+                linear_color_stop(t::sidebar(), 1.),
+            ))
+            .child(ui::icon(
                 gpui_kit_assets::IconName::Gamepad2,
                 56.,
-                t::text(),
+                if dim { t::subtle() } else { t::accent_text() },
             ))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(260.))
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .child(ui::chip(label, fg, bg)),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .gap(px(2.))
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap(px(10.))
+                        ui::icon_button(
+                            ("edit", ix),
+                            gpui_kit_assets::IconName::Pencil,
+                            "编辑名称和备注",
+                        )
+                        .size(px(32.))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.open_edit(ix, window, cx)),
+                        ),
+                    )
+                    .when(h.paired, |d| {
+                        d.child(
+                            ui::icon_button(
+                                ("forget", ix),
+                                gpui_kit_assets::IconName::Trash,
+                                "删除配对",
+                            )
+                            .size(px(32.))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.open_forget(ix, window, cx),
+                            )),
+                        )
+                    }),
+            );
+        v_flex()
+            .debug_selector(move || format!("host-card-{ix}"))
+            .min_w_0()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t::line())
+            .bg(t::card())
+            .overflow_hidden()
+            .child(hero)
+            .child(
+                v_flex()
+                    .gap(px(16.))
+                    .p(px(20.))
+                    .child(
+                        v_flex()
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(20.))
-                                    .line_height(px(28.))
+                                    .text_size(px(17.))
+                                    .line_height(px(22.))
                                     .font_weight(FontWeight::BOLD)
+                                    .truncate()
                                     .child(h.name.clone()),
                             )
-                            .child(ui::chip(label, fg, bg)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .text_color(t::muted())
-                            .child(meta),
-                    ),
-            )
-            .child(self.host_actions(ix, 40., cx));
-
-        let now = crate::app::now(cx);
-        let notice = if let Some(other) = &h.in_use_by {
-            Some(ui::notice(
-                Tone::Warn,
-                IconName::TriangleAlert,
-                Rich::new().plain(&format!(
-                    "另一台设备「{}」正在串流这台 PS5。一台 PS5 同时只能由一台设备控制。",
-                    other.device
-                )),
-                None,
-            ))
-        } else if let Some(until) = h.kept_until {
-            Some(ui::notice(
-                Tone::Info,
-                gpui_kit_assets::IconName::Clock,
-                Rich::new()
-                    .plain("网关还保持着上次的会话，剩余 ")
-                    .bold(&mm_ss(remaining(until, now)), t::accent_text())
-                    .plain("。继续串流不用重新握手，约 1 秒出画；时间到了网关会结束会话。"),
-                None,
-            ))
-        } else if h.power == Power::Offline {
-            Some(ui::notice(
-                Tone::Neutral,
-                IconName::Info,
-                Rich::new().plain(OFFLINE_HINT),
-                None,
-            ))
-        } else {
-            None
-        };
-
-        let (profile, hint) = recommended(gw);
-        let preset_name = if self.settings.is_customized() {
-            format!("{}（已微调）", self.settings.preset.label())
-        } else {
-            self.settings.preset.label().to_owned()
-        };
-        let interp = self.settings.interp;
-        let well = || ui::well().flex_1().min_w(px(240.));
-        let wells = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(
-                well()
-                    .child(ui::caption("推荐档位"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(profile))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(t::muted())
-                            .child(hint),
-                    ),
-            )
-            .child(
-                well()
-                    .child(ui::caption("串流设置（全局）"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(format!(
-                        "{preset_name} · {}",
-                        self.settings.quality_summary()
-                    )))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(t::muted())
-                            .child("所有 PS5 共用 · ")
+                            .children(h.note.clone().map(|note| {
+                                h_flex()
+                                    .debug_selector(move || format!("host-note-{ix}"))
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .child(ui::icon(
+                                        gpui_kit_assets::IconName::StickyNote,
+                                        14.,
+                                        t::subtle(),
+                                    ))
+                                    .child(div().min_w_0().truncate().child(note))
+                            }))
                             .child(
-                                ui::link("change-profile", "去设置更改").on_click(cx.listener(
-                                    |this, _, _, cx| this.go(Screen::Main(Page::Settings), cx),
-                                )),
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(20.))
+                                    .text_color(t::muted())
+                                    .child(meta),
                             ),
-                    ),
+                    )
+                    .child(self.host_actions(ix, cx)),
             )
-            .child(
-                well()
-                    .child(ui::caption("补帧（全局）"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(interp.label()))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(t::muted())
-                            .child(interp.effect(DISPLAY_HZ, self.settings.fps)),
-                    ),
-            );
-
-        ui::card()
-            .gap(px(20.))
-            .p(px(24.))
-            .rounded(px(14.))
-            .child(header)
-            .children(notice)
-            .child(wells)
-    }
-
-    /// A console other than the big card's: unpaired ones offer pairing.
-    fn host_row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let h = &self.hosts[ix];
-        let (state, _, _) = self.host_state(ix);
-        let meta = if h.paired {
-            format!("{} · {state} · 已配对", h.addr)
-        } else if h.local_pairing {
-            format!("{} · {state} · 这台电脑配对过，网关还没有", h.addr)
-        } else {
-            format!("{} · {state} · 还没配对", h.addr)
-        };
-        let action = if h.paired {
-            self.host_actions(ix, 36., cx).into_any_element()
-        } else if h.local_pairing {
-            let this_one = self.busy.syncing.is_some() && self.busy.syncing == h.mac;
-            ui::secondary_button(
-                ("sync-host", ix),
-                if this_one {
-                    "正在同步…"
-                } else {
-                    "同步到网关"
-                },
-            )
-            .loading(this_one)
-            .disabled(self.busy.syncing.is_some() && !this_one)
-            .tooltip("把这台电脑上的配对交给网关保存，网关不用再和 PS5 配对一次")
-            .on_click(cx.listener(move |this, _, window, cx| this.sync_pairing(ix, window, cx)))
-            .into_any_element()
-        } else {
-            ui::secondary_button(("pair-host", ix), "配对")
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.open_pair(Some(ix), window, cx)),
-                )
-                .into_any_element()
-        };
-        ui::card()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(16.))
-            .gap_y(px(12.))
-            .px(px(20.))
-            .py(px(16.))
-            .child(ui::icon_tile(
-                gpui_kit_assets::IconName::Gamepad2,
-                40.,
-                t::muted(),
-            ))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(px(240.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(h.name.clone()))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .text_color(t::muted())
-                            .child(meta),
-                    ),
-            )
-            .child(action)
     }
 
     pub fn open_takeover(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {

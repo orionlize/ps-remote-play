@@ -24,6 +24,8 @@ pub struct Saved {
     /// sent when the console asks for it at login, so a locked console
     /// unlocks without asking. Digits as typed (it may start with 0).
     pub login_pin: Option<String>,
+    /// The user's note on the console (备注), one line.
+    pub note: Option<String>,
     pub path: PathBuf,
 }
 
@@ -41,6 +43,7 @@ impl Saved {
             console_pin: self.host.console_pin,
             addr: self.addr.clone(),
             login_pin: self.login_pin.clone(),
+            note: self.note.clone(),
         }
     }
 }
@@ -50,6 +53,7 @@ pub struct Record {
     pub host: RegisteredHost,
     pub addr: Option<String>,
     pub login_pin: Option<String>,
+    pub note: Option<String>,
 }
 
 /// A pairing another device sent, checked as strictly as a file is read.
@@ -98,6 +102,7 @@ pub fn from_wire(p: &Pairing) -> Result<Record> {
         },
         addr,
         login_pin,
+        note: p.note.as_deref().and_then(crate::console_note),
     })
 }
 
@@ -155,7 +160,7 @@ impl Store {
     }
 
     pub fn save(&self, host: &RegisteredHost, addr: &str) -> Result<PathBuf> {
-        save_in(&self.dir, host, addr, None)
+        save_in(&self.dir, host, addr, None, None)
     }
 
     /// Saves a registration with its address and login passcode, as
@@ -166,6 +171,7 @@ impl Store {
             &record.host,
             record.addr.as_deref().unwrap_or(""),
             record.login_pin.as_deref(),
+            record.note.as_deref(),
         )
     }
 
@@ -184,17 +190,46 @@ impl Store {
     pub fn set_login_pin(&self, mac: &str, pin: Option<&str>) -> Result<()> {
         set_login_pin_in(&self.dir, mac, pin)
     }
+
+    pub fn edit(&self, mac: &str, name: Option<&str>, note: Option<&str>) -> Result<()> {
+        edit_in(&self.dir, mac, name, note)
+    }
 }
 
 /// Saves a new registration. Pairing again starts over: a remembered login
 /// passcode goes with the old one.
 pub fn save(host: &RegisteredHost, addr: &str) -> Result<PathBuf> {
-    save_in(&dir()?, host, addr, None)
+    save_in(&dir()?, host, addr, None, None)
 }
 
 /// Remembers the console user's login passcode, or forgets it (`None`).
 pub fn set_login_pin(mac: &str, pin: Option<&str>) -> Result<()> {
     set_login_pin_in(&dir()?, mac, pin)
+}
+
+/// Changes a paired console's name and note. `None` keeps what it has;
+/// an empty note removes it, an empty name is refused.
+pub fn edit(mac: &str, name: Option<&str>, note: Option<&str>) -> Result<()> {
+    edit_in(&dir()?, mac, name, note)
+}
+
+fn edit_in(dir: &Path, mac: &str, name: Option<&str>, note: Option<&str>) -> Result<()> {
+    let mut saved = load_in(dir, mac)?;
+    if let Some(name) = name {
+        saved.host.server_nickname =
+            crate::console_name(name).ok_or_else(|| anyhow!("a name can't be empty"))?;
+    }
+    if let Some(note) = note {
+        saved.note = crate::console_note(note);
+    }
+    save_in(
+        dir,
+        &saved.host,
+        saved.addr.as_deref().unwrap_or(""),
+        saved.login_pin.as_deref(),
+        saved.note.as_deref(),
+    )?;
+    Ok(())
 }
 
 fn set_login_pin_in(dir: &Path, mac: &str, pin: Option<&str>) -> Result<()> {
@@ -206,7 +241,13 @@ fn set_login_pin_in(dir: &Path, mac: &str, pin: Option<&str>) -> Result<()> {
     if saved.login_pin.as_deref() == pin {
         return Ok(());
     }
-    save_in(dir, &saved.host, saved.addr.as_deref().unwrap_or(""), pin)?;
+    save_in(
+        dir,
+        &saved.host,
+        saved.addr.as_deref().unwrap_or(""),
+        pin,
+        saved.note.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -215,6 +256,7 @@ fn save_in(
     host: &RegisteredHost,
     addr: &str,
     login_pin: Option<&str>,
+    note: Option<&str>,
 ) -> Result<PathBuf> {
     let dir = dir.to_owned();
     DirBuilder::new()
@@ -242,6 +284,9 @@ fn save_in(
     );
     if let Some(pin) = login_pin {
         text.push_str(&format!("login_pin = {pin}\n"));
+    }
+    if let Some(note) = note.and_then(crate::console_note) {
+        text.push_str(&format!("note = {note}\n"));
     }
     let mut file = OpenOptions::new()
         .write(true)
@@ -322,15 +367,23 @@ fn read(path: &Path) -> Result<Saved> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     parse(&text)
         .with_context(|| format!("parsing {}", path.display()))
-        .map(|(host, addr, login_pin)| Saved {
+        .map(|(host, addr, login_pin, note)| Saved {
             host,
             addr,
             login_pin,
+            note,
             path: path.to_owned(),
         })
 }
 
-fn parse(text: &str) -> Result<(RegisteredHost, Option<String>, Option<String>)> {
+type Parsed = (
+    RegisteredHost,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn parse(text: &str) -> Result<Parsed> {
     let mut host = RegisteredHost {
         target: sys::CHIAKI_TARGET_PS5_UNKNOWN,
         server_mac: [0; 6],
@@ -342,7 +395,7 @@ fn parse(text: &str) -> Result<(RegisteredHost, Option<String>, Option<String>)>
     };
     let (mut have_mac, mut have_target, mut have_regist_key, mut have_rp_key) =
         (false, false, false, false);
-    let (mut addr, mut login_pin) = (None, None);
+    let (mut addr, mut login_pin, mut note) = (None, None, None);
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -379,6 +432,7 @@ fn parse(text: &str) -> Result<(RegisteredHost, Option<String>, Option<String>)>
                 Some(pin) => login_pin = Some(pin.to_owned()),
                 None => log::warn!("line {}: login_pin is not 4 digits; ignored", n + 1),
             },
+            "note" => note = crate::console_note(value),
             other => log::warn!("line {}: unknown key {other:?}", n + 1),
         }
     }
@@ -392,7 +446,7 @@ fn parse(text: &str) -> Result<(RegisteredHost, Option<String>, Option<String>)>
             bail!("missing {key}");
         }
     }
-    Ok((host, addr, login_pin))
+    Ok((host, addr, login_pin, note))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -508,6 +562,44 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_keeps_the_keys_and_the_passcode() {
+        let tmp = std::env::temp_dir().join(format!("consoles-store-name-{}", std::process::id()));
+        let store = Store::at(&tmp);
+        store.save(&sample(), "10.0.0.2").unwrap();
+        store.set_login_pin("70662a1b2c3d", Some("0427")).unwrap();
+        store
+            .edit(
+                "70662a1b2c3d",
+                Some("  客厅\n PS5 "),
+                Some(" 楼下电视\n那台 "),
+            )
+            .unwrap();
+        let saved = store.load("70662a1b2c3d").unwrap();
+        assert_eq!(saved.host.server_nickname, "客厅 PS5");
+        assert_eq!(saved.note.as_deref(), Some("楼下电视 那台"));
+        // A passcode saved later keeps the note; an empty note goes.
+        store.set_login_pin("70662a1b2c3d", Some("0427")).unwrap();
+        assert_eq!(
+            store.load("70662a1b2c3d").unwrap().note.as_deref(),
+            Some("楼下电视 那台")
+        );
+        store.edit("70662a1b2c3d", None, Some("")).unwrap();
+        assert_eq!(store.load("70662a1b2c3d").unwrap().note, None);
+        assert_eq!(saved.host.rp_key, sample().rp_key);
+        assert_eq!(saved.login_pin.as_deref(), Some("0427"));
+        assert_eq!(saved.addr.as_deref(), Some("10.0.0.2"));
+        assert!(
+            store.edit("70662a1b2c3d", Some("  "), None).is_err(),
+            "empty"
+        );
+        assert!(
+            store.edit("cafe00000001", Some("x"), None).is_err(),
+            "not paired"
+        );
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn a_pairing_crosses_to_another_store_whole() {
         let tmp = std::env::temp_dir().join(format!("consoles-store-wire-{}", std::process::id()));
         let here = Store::at(tmp.join("client"));
@@ -535,9 +627,11 @@ mod tests {
             host: sample(),
             addr: Some("10.0.0.2".into()),
             login_pin: None,
+            note: Some("楼下".into()),
             path: PathBuf::new(),
         }
         .to_wire();
+        assert_eq!(from_wire(&good).unwrap().note.as_deref(), Some("楼下"));
         assert!(from_wire(&good).is_ok());
         let bad = |change: fn(&mut Pairing)| {
             let mut p = good.clone();

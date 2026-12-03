@@ -294,7 +294,7 @@ impl AppView {
             .child(input)
             .child(stream)
             .child(ui::caption("设置只在这次运行里有效，还不会保存。"));
-        Self::page_body(820., body)
+        Self::page_body(body)
     }
 
     /// Applies `preset` together with its corresponding 补帧, 画质 and 抖动缓冲

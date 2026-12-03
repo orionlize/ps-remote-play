@@ -103,17 +103,6 @@ impl Rich {
             },
         )
     }
-
-    pub fn bold(self, s: &str, color: Hsla) -> Rich {
-        self.styled(
-            s,
-            HighlightStyle {
-                color: Some(color),
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
-            },
-        )
-    }
 }
 
 impl IntoElement for Rich {
@@ -209,7 +198,6 @@ pub enum Tone {
     Error,
     Ok,
     Info,
-    Neutral,
 }
 
 impl Tone {
@@ -220,7 +208,6 @@ impl Tone {
             Tone::Error => (t::err(), t::err_bg(), t::err_line()),
             Tone::Ok => (t::ok(), t::ok_bg(), t::ok_line()),
             Tone::Info => (t::accent_text(), t::selected(), t::selected_line()),
-            Tone::Neutral => (t::muted(), t::raised(), t::line_strong()),
         }
     }
 
@@ -229,7 +216,7 @@ impl Tone {
             Tone::Warn => IconName::TriangleAlert,
             Tone::Error => IconName::CircleAlert,
             Tone::Ok => IconName::Check,
-            Tone::Info | Tone::Neutral => IconName::Info,
+            Tone::Info => IconName::Info,
         }
     }
 }
@@ -597,17 +584,6 @@ pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statefu
         .cursor_pointer()
         .hover(|s| s.text_color(t::link_hover()))
         .child(label.into())
-}
-
-/// Two-line value with a caption (gateway card).
-pub fn stat(label: impl Into<SharedString>, value: impl Into<SharedString>, color: Hsla) -> Div {
-    v_flex().child(caption(label)).child(
-        div()
-            .mt(px(2.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(color)
-            .child(value.into()),
-    )
 }
 
 /// A centred dialog over a scrim, at most `width` wide. Clicks on the scrim

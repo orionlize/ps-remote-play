@@ -66,6 +66,7 @@ fn self_hello(addr: &str) -> Gateway {
 
 fn home_gateway() -> FakeGateway {
     let console = |mac: &str, name: &str, addr: &str, state, paired| ConsoleInfo {
+        note: None,
         mac: mac.into(),
         name: name.into(),
         addr: Some(addr.into()),
@@ -256,6 +257,7 @@ impl Stream for FakeStream {
 fn home() -> World {
     World {
         registered: vec![Registered {
+            note: None,
             mac: LIVING.into(),
             name: "客厅 PS5".into(),
             addr: Some("192.168.1.23".into()),
@@ -326,6 +328,7 @@ impl Backend for Fake {
             .find(|r| r.mac == mac)
             .ok_or_else(|| anyhow::anyhow!("not paired here"))?;
         Ok(Pairing {
+            note: r.note.clone(),
             mac: r.mac.clone(),
             name: r.name.clone(),
             target: 1_000_100,
@@ -340,6 +343,22 @@ impl Backend for Fake {
 
     fn forget(&self, mac: &str) -> anyhow::Result<()> {
         self.world().registered.retain(|r| r.mac != mac);
+        Ok(())
+    }
+
+    fn edit(&self, mac: &str, name: Option<&str>, note: Option<&str>) -> anyhow::Result<()> {
+        let mut w = self.world();
+        let r = w
+            .registered
+            .iter_mut()
+            .find(|r| r.mac == mac)
+            .expect("paired");
+        if let Some(name) = name {
+            r.name = name.to_owned();
+        }
+        if let Some(note) = note {
+            r.note = consoles::console_note(note);
+        }
         Ok(())
     }
 
@@ -358,17 +377,27 @@ impl Backend for Fake {
         Ok(self.world().found.clone())
     }
 
-    fn register(&self, addr: &str, _: [u8; 8], _: u32) -> Result<Registered, PairError> {
+    fn register(
+        &self,
+        addr: &str,
+        _: [u8; 8],
+        _: u32,
+        name: Option<&str>,
+    ) -> Result<Registered, PairError> {
         let mut w = self.world();
         if let Some(e) = w.pair.take() {
             return Err(e);
         }
         let known = w.found.iter().find(|f| f.addr == addr);
         let r = Registered {
+            note: None,
             mac: known
                 .and_then(|f| f.mac.clone())
                 .unwrap_or_else(|| "cafe00000001".into()),
-            name: known.map_or_else(|| "PS5-777".into(), |f| f.name.clone()),
+            name: name.map_or_else(
+                || known.map_or_else(|| "PS5-777".into(), |f| f.name.clone()),
+                str::to_owned,
+            ),
             addr: Some(addr.into()),
             login_pin: None,
         };
@@ -541,13 +570,16 @@ impl Backend for Fake {
                 g.console(mac).state = PowerState::Ready;
                 Response::Woke { ms: 12_000 }
             }
-            Request::Register { addr, .. } => {
+            Request::Register { addr, name, .. } => {
                 let c = g
                     .consoles
                     .iter_mut()
                     .find(|c| c.addr.as_deref() == Some(addr.as_str()))
                     .expect("a console the gateway sees");
                 c.paired = true;
+                if let Some(name) = name {
+                    c.name = name.clone();
+                }
                 Response::Registered {
                     mac: c.mac.clone(),
                     name: c.name.clone(),
@@ -572,6 +604,7 @@ impl Backend for Fake {
                     }
                     None => {
                         g.consoles.push(ConsoleInfo {
+                            note: None,
                             mac: p.mac.clone(),
                             name: p.name.clone(),
                             addr: p.addr,
@@ -589,6 +622,16 @@ impl Backend for Fake {
             }
             Request::Forget { mac } => {
                 g.console(mac).paired = false;
+                Response::Ok
+            }
+            Request::Edit { mac, name, note } => {
+                let c = g.console(mac);
+                if let Some(name) = name {
+                    c.name = name.clone();
+                }
+                if let Some(note) = note {
+                    c.note = consoles::console_note(note);
+                }
                 Response::Ok
             }
             Request::End { mac } => {
@@ -747,7 +790,7 @@ fn with_report(view: &Entity<AppView>, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn the_sidebar_switches_pages(cx: &mut TestAppContext) {
+fn the_header_switches_pages(cx: &mut TestAppContext) {
     let (_, view, cx) = open(cx, home(), &[]);
     for (item, page) in [
         ("nav-settings", Page::Settings),
@@ -764,6 +807,7 @@ fn the_sidebar_switches_pages(cx: &mut TestAppContext) {
 fn hosts_are_the_pairings_and_what_discovery_finds(cx: &mut TestAppContext) {
     let mut world = home();
     world.registered.push(Registered {
+        note: None,
         mac: "cc0000000003".into(),
         name: "卧室 PS5".into(),
         addr: Some("192.168.1.44".into()),
@@ -787,7 +831,12 @@ fn hosts_are_the_pairings_and_what_discovery_finds(cx: &mut TestAppContext) {
         assert!(v.gateway.is_none());
     });
     assert!(shows(cx, "gateway-empty"));
-    assert!(shows(cx, "pair-host-2"));
+    // A card for each one added; the study's waits on the pairing page.
+    assert!(shows(cx, "host-card-0") && shows(cx, "host-card-1"));
+    assert!(!shows(cx, "host-card-2"));
+    click(cx, "pair-new");
+    assert!(shows(cx, "pair-choice-0"));
+    click(cx, "nav-hosts");
 
     // The bedroom console comes on; rediscovering picks it up.
     fake.world().found.push(Found {
@@ -1226,11 +1275,61 @@ fn fill_pairing(view: &Entity<AppView>, cx: &mut VisualTestContext, account: &st
     draw(cx);
 }
 
+fn name_pairing(view: &Entity<AppView>, cx: &mut VisualTestContext, name: &str) {
+    let name = name.to_owned();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs
+                .pair_name
+                .update(cx, |s, cx| s.set_value(name.as_str(), window, cx));
+        })
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn a_console_added_takes_the_name_typed(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    click(cx, "pair-new");
+    name_pairing(&view, cx, "  游戏房\n PS5 ");
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "12345678");
+    click(cx, "pair-start");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.pair.stage, PairStage::Done(name) if name.as_ref() == "游戏房 PS5"));
+    });
+    assert_eq!(fake.world().registered[1].name, "游戏房 PS5");
+    // The next one starts with the field empty again.
+    click(cx, "pair-done");
+    click(cx, "pair-new");
+    view.read_with(cx, |v, cx| {
+        assert!(v.inputs.pair_name.read(cx).value().is_empty())
+    });
+}
+
+#[gpui::test]
+fn a_console_added_through_the_gateway_takes_the_name_typed(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "pair-new");
+    name_pairing(&view, cx, "游戏房 PS5");
+    fill_pairing(&view, cx, "AQIDBAUGBwg=", "12345678");
+    click(cx, "pair-start");
+    assert!(matches!(
+        gateway_asked(&fake).as_slice(),
+        [Request::Register { name: Some(n), .. }] if n == "游戏房 PS5"
+    ));
+    view.read_with(cx, |v, _| {
+        assert!(v.hosts.iter().any(|h| h.paired && h.name == "游戏房 PS5"))
+    });
+}
+
 #[gpui::test]
 fn pairing_checks_the_input_then_pairs(cx: &mut TestAppContext) {
     let (fake, view, cx) = open(cx, home(), &[]);
     click(cx, "pair-new");
-    assert_eq!(screen(&view, cx), Screen::Pair);
+    // A dialog over the hosts page.
+    assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| assert!(v.adding));
 
     click(cx, "pair-start");
     view.read_with(cx, |v, _| {
@@ -1252,6 +1351,84 @@ fn pairing_checks_the_input_then_pairs(cx: &mut TestAppContext) {
     assert_eq!(fake.world().registered.len(), 2);
     click(cx, "pair-done");
     assert_eq!(screen(&view, cx), Screen::Main(Page::Hosts));
+    view.read_with(cx, |v, _| assert!(!v.adding));
+    // 取消 closes it too.
+    click(cx, "pair-new");
+    click(cx, "pair-cancel");
+    view.read_with(cx, |v, _| assert!(!v.adding));
+}
+
+fn type_edit(view: &Entity<AppView>, cx: &mut VisualTestContext, name: &str, note: &str) {
+    let (name, note) = (name.to_owned(), note.to_owned());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs
+                .rename
+                .update(cx, |s, cx| s.set_value(name.as_str(), window, cx));
+            v.inputs
+                .note
+                .update(cx, |s, cx| s.set_value(note.as_str(), window, cx));
+        })
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn a_console_added_can_be_renamed_and_noted(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, home(), &[]);
+    assert!(!shows(cx, "host-note-0"));
+    click(cx, "edit-0");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.editing, Some(0));
+        assert_eq!(v.inputs.rename.read(cx).value().as_ref(), "客厅 PS5");
+        assert!(v.inputs.note.read(cx).value().is_empty());
+    });
+    // An empty name keeps the dialog open.
+    type_edit(&view, cx, "   ", "");
+    click(cx, "edit-save");
+    view.read_with(cx, |v, _| assert_eq!(v.editing, Some(0)));
+    type_edit(&view, cx, " 大厅 PS5 ", " 楼下电视那台 ");
+    click(cx, "edit-save");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.editing, None);
+        assert_eq!(v.hosts[0].name, "大厅 PS5");
+        assert_eq!(v.hosts[0].note.as_deref(), Some("楼下电视那台"));
+    });
+    assert!(shows(cx, "host-note-0"));
+    assert_eq!(
+        fake.world().registered[0].note.as_deref(),
+        Some("楼下电视那台")
+    );
+    // Opening again shows both; clearing the note removes it.
+    click(cx, "edit-0");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.inputs.note.read(cx).value().as_ref(), "楼下电视那台")
+    });
+    type_edit(&view, cx, "大厅 PS5", "");
+    click(cx, "edit-save");
+    assert!(!shows(cx, "host-note-0"));
+    assert_eq!(fake.world().registered[0].note, None);
+}
+
+#[gpui::test]
+fn editing_through_the_gateway_saves_there_and_here(cx: &mut TestAppContext) {
+    let (fake, view, cx) = open(cx, paired_here_too(), &[]);
+    with_gateway(&fake, &view, cx);
+    click(cx, "edit-0");
+    type_edit(&view, cx, "大厅 PS5", "楼下");
+    click(cx, "edit-save");
+    assert!(gateway_asked(&fake).contains(&Request::Edit {
+        mac: LIVING.into(),
+        name: Some("大厅 PS5".into()),
+        note: Some("楼下".into()),
+    }));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.hosts[0].name, "大厅 PS5");
+        assert_eq!(v.hosts[0].note.as_deref(), Some("楼下"));
+    });
+    // This computer's copy agrees.
+    assert_eq!(fake.world().registered[0].name, "大厅 PS5");
+    assert_eq!(fake.world().registered[0].note.as_deref(), Some("楼下"));
 }
 
 #[gpui::test]
@@ -1423,6 +1600,7 @@ fn the_gateway_s_consoles_replace_the_home_network_s(cx: &mut TestAppContext) {
     let mut world = home();
     let mut gw = home_gateway();
     gw.consoles.push(ConsoleInfo {
+        note: None,
         mac: "cc0000000003".into(),
         name: "卧室 PS5".into(),
         addr: None,
@@ -1581,6 +1759,7 @@ fn pairing_through_the_gateway(cx: &mut TestAppContext) {
             addr: "192.168.1.31".into(),
             account_id: "578437695752307201".into(),
             pin: "12345678".into(),
+            name: None,
         }]
     );
     // Not on this computer.
@@ -1592,6 +1771,7 @@ fn pairing_through_the_gateway(cx: &mut TestAppContext) {
 fn paired_here_too() -> World {
     let mut world = home();
     world.registered.push(Registered {
+        note: None,
         mac: STUDY.into(),
         name: "书房 PS5".into(),
         addr: Some("192.168.1.31".into()),
@@ -1662,6 +1842,7 @@ fn this_computer_s_pairing_goes_to_the_gateway_on_its_own(cx: &mut TestAppContex
 fn a_pairing_the_gateway_does_not_see_goes_too(cx: &mut TestAppContext) {
     let mut world = home();
     world.registered.push(Registered {
+        note: None,
         mac: "cc0000000003".into(),
         name: "卧室 PS5".into(),
         addr: Some("192.168.1.40".into()),
@@ -1690,6 +1871,7 @@ fn a_pairing_the_gateway_does_not_see_goes_too(cx: &mut TestAppContext) {
 fn every_missing_pairing_goes_one_after_another(cx: &mut TestAppContext) {
     let mut world = paired_here_too();
     world.registered.push(Registered {
+        note: None,
         mac: "cc0000000003".into(),
         name: "卧室 PS5".into(),
         addr: Some("192.168.1.40".into()),

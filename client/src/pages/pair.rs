@@ -1,48 +1,40 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! 配对新主机: pick the console, give the PSN account ID and the 8 digits
-//! the PS5 shows. With a gateway, the gateway pairs and keeps the keys
-//! (FR-CON-02); without one, this computer does. Artboard "Pair".
+//! 添加主机, a dialog over the hosts page: pick the console, name it if
+//! you like, give the PSN account ID and the 8 digits the PS5 shows. With a
+//! gateway, the gateway pairs and keeps the keys (FR-CON-02); without one,
+//! this computer does. Also 重命名 for a console already added.
 
-use gpui::{AnyElement, Context, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, KeyDownEvent, ParentElement, Styled, Window, div, prelude::*, px};
 use gpui_component::input::{Input, OtpInput};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Disableable as _, IconName, Sizable as _, Size, h_flex, v_flex};
 
-use crate::app::{AppView, Page, PairStage, PsnStage, Screen};
+use crate::app::{AppView, PairStage, PsnStage};
 use crate::model::*;
 use crate::theme as t;
 use crate::ui::{self, Rich, Tone};
 
 impl AppView {
-    pub fn render_pair(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_pair(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let candidates = self.pair_candidates();
         let busy = matches!(self.pair.stage, PairStage::Busy);
         let done = matches!(self.pair.stage, PairStage::Done(_));
         let locked = busy || done;
 
-        let crumbs = h_flex()
-            .text_size(px(13.))
-            .child(
-                ui::link("crumb-hosts", "主机")
-                    .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx))),
-            )
-            .child(div().text_color(t::subtle()).child(" / 配对新主机"));
-
-        let header = v_flex()
-            .child(crumbs)
-            .child(ui::page_title("配对新主机").mt(px(6.)))
-            .child(
-                ui::muted(match &self.gateway {
-                    Some(gw) => format!(
-                        "每台 PS5 只需配对一次。由网关 {} 配对，密钥存在网关上；在外面经网关串流用的就是这份配对。",
-                        gw.name
-                    ),
-                    None => format!(
-                        "每台 PS5 只需配对一次。由这台电脑直接配对，密钥存在 {}（只有你能读）；连上网关后要在网关上再配对一次。",
-                        keys_dir()
-                    ),
-                })
-                .mt(px(4.)),
-            );
+        let header = ui::dialog_header(
+            ui::icon_tile(IconName::Plus, 40., t::accent_text()).bg(t::selected()),
+            "添加主机",
+            match &self.gateway {
+                Some(gw) => format!(
+                    "每台 PS5 只需配对一次。由网关 {} 配对，密钥存在网关上；在外面经网关串流用的就是这份配对。",
+                    gw.name
+                ),
+                None => format!(
+                    "每台 PS5 只需配对一次。由这台电脑直接配对，密钥存在 {}（只有你能读）。",
+                    keys_dir()
+                ),
+            },
+        );
 
         // 1. Which console.
         let row = |id: (&'static str, usize), on: bool| {
@@ -61,7 +53,15 @@ impl AppView {
                         .hover(|s| s.border_color(t::line_strong()))
                 })
                 .when(!locked, |d| d.cursor_pointer())
-                .child(ui::radio_dot(on))
+                // As tall as a line of text, so the dot stays on the title's
+                // line when the row grows (按地址添加's address field).
+                .child(
+                    div()
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .child(ui::radio_dot(on)),
+                )
         };
         let by_address = self.pair.choice >= candidates.len();
         let mut hosts = v_flex().gap(px(8.));
@@ -100,12 +100,28 @@ impl AppView {
         let manual = candidates.len();
         hosts = hosts.child(
             row(("pair-choice", manual), by_address)
+                .items_start()
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Rich::new()
-                            .strong("按地址添加", t::text())
-                            .color(" · 没发现它时，填 PS5 在家里局域网的 IP", t::muted()),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(10.))
+                        .child(
+                            Rich::new()
+                                .strong("按地址添加", t::text())
+                                .color(" · 没发现它时，填 PS5 在家里局域网的 IP", t::muted()),
+                        )
+                        // Under its own title, inside the row.
+                        .when(by_address, |d| {
+                            d.child(
+                                Input::new(&self.inputs.pair_addr)
+                                    .h(px(36.))
+                                    .font_family(t::MONO_FONT)
+                                    .text_size(px(13.))
+                                    .max_w(px(320.))
+                                    .disabled(locked),
+                            )
+                        }),
                 )
                 .when(!locked, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
@@ -130,20 +146,32 @@ impl AppView {
                 None,
             ));
         }
-        if by_address {
-            hosts = hosts.child(
-                div().pl(px(44.)).child(
-                    Input::new(&self.inputs.pair_addr)
-                        .h(px(36.))
-                        .font_family(t::MONO_FONT)
-                        .text_size(px(13.))
-                        .max_w(px(320.))
-                        .disabled(locked),
-                ),
+        let section = || {
+            v_flex()
+                .gap(px(12.))
+                .pt(px(20.))
+                .border_t_1()
+                .border_color(t::divider())
+        };
+        let pick = section()
+            .child(ui::step_title(1, "选择主机"))
+            .child(hosts)
+            .child(
+                v_flex()
+                    .gap(px(6.))
+                    .pt(px(8.))
+                    .child(ui::caption("名称（可选）"))
+                    .child(
+                        Input::new(&self.inputs.pair_name)
+                            .h(px(36.))
+                            .max_w(px(360.))
+                            .disabled(locked),
+                    )
+                    .child(ui::small(format!(
+                        "主机页上显示这个名字，最多 {} 个字。",
+                        consoles::NAME_MAX
+                    ))),
             );
-        }
-        let section = || ui::card().gap(px(12.)).p(px(20.));
-        let pick = section().child(ui::step_title(1, "选择主机")).child(hosts);
 
         // 2. Account ID.
         let psn_busy = matches!(self.pair.psn.stage, PsnStage::Busy);
@@ -244,11 +272,11 @@ impl AppView {
             PairStage::Editing | PairStage::Busy => {}
         }
 
-        let to_hosts = cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx));
+        let close = cx.listener(|this, _, _, cx| this.close_pair(cx));
         let buttons = match &self.pair.stage {
-            PairStage::Done(_) => {
-                h_flex().child(ui::primary_button("pair-done", "回到主机").on_click(to_hosts))
-            }
+            PairStage::Done(_) => h_flex()
+                .justify_end()
+                .child(ui::primary_button("pair-done", "完成").on_click(close)),
             stage => {
                 let label = match stage {
                     PairStage::Busy => "正在配对…",
@@ -256,7 +284,15 @@ impl AppView {
                     _ => "开始配对",
                 };
                 h_flex()
+                    .justify_end()
                     .gap(px(8.))
+                    .child(
+                        ui::secondary_button("pair-cancel", "取消")
+                            .h(px(40.))
+                            .px(px(16.))
+                            .disabled(busy)
+                            .on_click(close),
+                    )
                     .child(
                         ui::primary_button("pair-start", label)
                             .loading(busy)
@@ -265,20 +301,111 @@ impl AppView {
                                 cx.listener(|this, _, window, cx| this.start_pairing(window, cx)),
                             ),
                     )
-                    .child(
-                        ui::secondary_button("pair-cancel", "取消")
-                            .h(px(40.))
-                            .px(px(16.))
-                            .on_click(to_hosts),
-                    )
             }
         };
-        column = column.child(buttons.flex_wrap().items_center());
-        Self::page_body(720., column)
+        // The steps scroll; the buttons stay at the foot.
+        let height = f32::from(window.viewport_size().height) - 200.;
+        ui::dialog(
+            "pair",
+            680.,
+            cx.listener(|this, _, _, cx| this.close_pair(cx)),
+            v_flex()
+                .gap(px(20.))
+                .child(
+                    div()
+                        .id("pair-steps")
+                        .max_h(px(height.max(240.)))
+                        .overflow_y_scrollbar()
+                        .child(column.pr(px(8.))),
+                )
+                .child(buttons.flex_wrap().items_center()),
+        )
+        .track_focus(&self.dialog_focus)
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.close_pair(cx);
+            }
+        }))
+        .into_any_element()
     }
 }
 
 impl AppView {
+    /// 编辑主机 for a console already added: its name and note (备注).
+    pub fn render_edit(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(h) = self.hosts.get(ix) else {
+            return div().into_any_element();
+        };
+        let where_ = match (&self.gateway, h.paired) {
+            (Some(gw), true) => format!(
+                "名称和备注存在网关 {} 上，用这个网关的设备都会看到。",
+                gw.name
+            ),
+            _ => "名称和备注存在这台电脑的配对记录里。".to_owned(),
+        };
+        let field = |label: &'static str, input, hint: String| {
+            v_flex()
+                .gap(px(6.))
+                .child(ui::caption(label))
+                .child(Input::new(input).h(px(36.)))
+                .child(ui::small(hint))
+        };
+        ui::dialog(
+            "edit-host",
+            480.,
+            cx.listener(|this, _, _, cx| this.close_edit(cx)),
+            v_flex()
+                .gap(px(16.))
+                .child(ui::dialog_header(
+                    ui::icon_tile(gpui_kit_assets::IconName::Pencil, 40., t::accent_text())
+                        .bg(t::selected()),
+                    format!("编辑{}", h.name),
+                    where_,
+                ))
+                .child(field(
+                    "名称",
+                    &self.inputs.rename,
+                    format!("主机卡片上的大字，最多 {} 个字。", consoles::NAME_MAX),
+                ))
+                .child(field(
+                    "备注（可选）",
+                    &self.inputs.note,
+                    format!(
+                        "写在名称下面，最多 {} 个字；清空就删掉备注。",
+                        consoles::NOTE_MAX
+                    ),
+                ))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            ui::secondary_button("edit-cancel", "取消")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_edit(cx))),
+                        )
+                        .child(
+                            ui::primary_button("edit-save", "保存")
+                                .h(px(36.))
+                                .px(px(16.))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.confirm_edit(window, cx)
+                                    }),
+                                ),
+                        ),
+                ),
+        )
+        .track_focus(&self.dialog_focus)
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => this.close_edit(cx),
+                "enter" => this.confirm_edit(window, cx),
+                _ => {}
+            }
+        }))
+        .into_any_element()
+    }
+
     /// Under the account ID while Sony's sign-in page is open: where to
     /// paste the address it ends on.
     fn render_psn_login(&self, locked: bool, cx: &mut Context<Self>) -> AnyElement {

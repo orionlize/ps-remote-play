@@ -96,6 +96,6 @@ impl AppView {
             .when(!self.reports.is_empty(), |d| {
                 d.child(ui::card().overflow_hidden().children(rows))
             });
-        Self::page_body(820., body)
+        Self::page_body(body)
     }
 }

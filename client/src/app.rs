@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The window's root view: which screen is up, the calls into `backend`
-//! (run on the background executor), and the sidebar shell around the pages
+//! (run on the background executor), and the header shell over the pages
 //! in `pages/`.
 
 use std::collections::HashSet;
@@ -19,7 +19,7 @@ use gpui_component::notification::Notification;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{SelectEvent, SelectState};
-use gpui_component::{IconName, IndexPath, WindowExt as _, h_flex, v_flex};
+use gpui_component::{IconName, IndexPath, Selectable as _, WindowExt as _, h_flex, v_flex};
 
 use gwproto::api::{ConsoleInfo, Request};
 
@@ -30,6 +30,12 @@ use crate::theme as t;
 use crate::ui;
 
 pub use crate::backend::WAKE_TIMEOUT;
+
+/// Space each side of a page, the same as the header's.
+pub const PAGE_GUTTER: f32 = 24.;
+/// The widest a page's content gets; past it, on very wide windows, the
+/// page centres.
+pub const PAGE_MAX: f32 = 1600.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -44,7 +50,6 @@ pub enum Screen {
     /// Pick the gateway ("连接网关" on the hosts page).
     Gateway,
     Main(Page),
-    Pair,
     /// Waking the console before the stream.
     Connecting,
     /// Stands in for the stream until the video pipeline is wired in.
@@ -256,6 +261,12 @@ pub struct Busy {
 pub struct Inputs {
     pub gateway_addr: Entity<InputState>,
     pub pair_addr: Entity<InputState>,
+    /// What to call the console being added; empty keeps its own name.
+    pub pair_name: Entity<InputState>,
+    /// The name in 编辑主机.
+    pub rename: Entity<InputState>,
+    /// The note (备注) in 编辑主机.
+    pub note: Entity<InputState>,
     pub account: Entity<InputState>,
     /// The address Sony's sign-in ends on, pasted back.
     pub psn_redirect: Entity<InputState>,
@@ -314,6 +325,10 @@ pub struct AppView {
     pub takeover: Option<usize>,
     /// Host whose "删除" dialog is open.
     pub forgetting: Option<usize>,
+    /// The 添加主机 dialog is open.
+    pub adding: bool,
+    /// The console the 编辑主机 dialog (name, note) is for.
+    pub editing: Option<usize>,
     pub connect: Option<Connect>,
     /// While on the stream screen.
     pub session: Option<Session>,
@@ -425,6 +440,13 @@ impl AppView {
                 InputState::new(window, cx).placeholder("home-gw、100.x.y.z 或 192.168.x.y")
             }),
             pair_addr: cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.40")),
+            rename: cx.new(|cx| InputState::new(window, cx)),
+            note: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("比如「楼下电视那台」「孩子的账号」")
+            }),
+            pair_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("比如「客厅 PS5」，留空就用 PS5 自己的名字")
+            }),
             account: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Base64（如 AbCdEfGh123=）或数字 ID")
             }),
@@ -642,7 +664,7 @@ impl AppView {
             Some("settings") => Screen::Main(Page::Settings),
             Some("diagnostics") => Screen::Main(Page::Diagnostics),
             Some("about") => Screen::Main(Page::About),
-            Some("pair") => Screen::Pair,
+            Some("pair") => Screen::Main(Page::Hosts),
             Some("report") => Screen::Report,
             Some("reports") => Screen::Reports,
             Some("relay") => Screen::RelayGuide,
@@ -684,6 +706,8 @@ impl AppView {
             checked_at: None,
             takeover: None,
             forgetting: None,
+            adding: args.page.as_deref() == Some("pair"),
+            editing: None,
             connect: None,
             session: None,
             live: None,
@@ -729,7 +753,7 @@ impl AppView {
         view
     }
 
-    /// The first paired console: the big card on the hosts page.
+    /// The first paired console, which `--connect` streams from.
     pub fn primary_host(&self) -> Option<usize> {
         self.hosts.iter().position(|h| h.paired)
     }
@@ -2047,7 +2071,107 @@ impl AppView {
         self.inputs
             .pin
             .update(cx, |pin, cx| pin.set_value("", window, cx));
-        self.go(Screen::Pair, cx);
+        self.inputs
+            .pair_name
+            .update(cx, |name, cx| name.set_value("", window, cx));
+        self.adding = true;
+        self.dialog_focus.focus(window, cx);
+        self.go(Screen::Main(Page::Hosts), cx);
+    }
+
+    /// Closes 添加主机; not while the console is being paired.
+    pub fn close_pair(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.pair.stage, PairStage::Busy) {
+            return;
+        }
+        self.adding = false;
+        cx.notify();
+    }
+
+    pub fn open_edit(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(h) = self.hosts.get(ix) else {
+            return;
+        };
+        let (name, note) = (h.name.clone(), h.note.clone().unwrap_or_default());
+        self.editing = Some(ix);
+        self.inputs
+            .note
+            .update(cx, |input, cx| input.set_value(note, window, cx));
+        self.inputs.rename.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        cx.notify();
+    }
+
+    /// Saves the name and note where the card's pairing is: the gateway's,
+    /// or this computer's. This computer's copy of a gateway's pairing gets
+    /// them too, so the two agree.
+    pub fn confirm_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.editing else {
+            return;
+        };
+        let Some(name) = consoles::console_name(&self.inputs.rename.read(cx).value()) else {
+            return self.fail(window, cx, "名称不能是空的");
+        };
+        let note = consoles::console_note(&self.inputs.note.read(cx).value());
+        self.editing = None;
+        let Some(h) = self.hosts.get(ix) else {
+            return;
+        };
+        let Some(mac) = h.mac.clone() else {
+            return;
+        };
+        if h.name == name && h.note == note {
+            return cx.notify();
+        }
+        let note_text = note.clone().unwrap_or_default();
+        let local = self.local.iter().any(|r| r.mac == mac);
+        let saved_here = local.then(|| self.backend.edit(&mac, Some(&name), Some(&note_text)));
+        match (&self.gateway, h.paired) {
+            (Some(gw), true) => {
+                let (backend, gw) = (self.backend.clone(), gw.address.clone());
+                let req = Request::Edit {
+                    mac,
+                    name: Some(name),
+                    note: Some(note_text),
+                };
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { backend::gw_ok(&*backend, &gw, &req) })
+                        .await;
+                    this.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(()) => this.notify(window, cx, "已保存"),
+                            Err(e) => this.fail(window, cx, format!("没能保存：{e:#}")),
+                        }
+                        this.local = backend::registered_or_log(&*this.backend);
+                        this.rediscover(false, window, cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            _ => match saved_here {
+                Some(Ok(())) => {
+                    if self.gateway.is_some() {
+                        self.local = backend::registered_or_log(&*self.backend);
+                        self.remerge();
+                    } else {
+                        self.reload_registered();
+                    }
+                    self.notify(window, cx, "已保存");
+                }
+                Some(Err(e)) => self.fail(window, cx, format!("没能保存：{e:#}")),
+                None => {}
+            },
+        }
+        cx.notify();
     }
 
     /// Opens Sony's sign-in page in the browser and waits for the address it
@@ -2142,6 +2266,7 @@ impl AppView {
         let typed = self.inputs.pair_addr.read(cx).value().trim().to_owned();
         let account = consoles::parse_account_id(&self.inputs.account.read(cx).value());
         let pin = consoles::parse_pin(self.inputs.pin.read(cx).value());
+        let name = consoles::console_name(&self.inputs.pair_name.read(cx).value());
         let addr = picked.unwrap_or(typed);
         let (account, pin) = match (valid_ipv4(&addr), account, pin) {
             (false, _, _) => {
@@ -2165,8 +2290,15 @@ impl AppView {
             let result = cx
                 .background_spawn(async move {
                     match gateway {
-                        Some(gw) => backend::gw_register(&*backend, &gw, &target, account, pin),
-                        None => backend.register(&target, account, pin),
+                        Some(gw) => backend::gw_register(
+                            &*backend,
+                            &gw,
+                            &target,
+                            account,
+                            pin,
+                            name.as_deref(),
+                        ),
+                        None => backend.register(&target, account, pin, name.as_deref()),
                     }
                 })
                 .await;
@@ -2552,215 +2684,189 @@ impl AppView {
     /// A scrolling page body. `track_caller` gives each page its own scroll
     /// position, since the scrollbar's id comes from the call site.
     #[track_caller]
-    pub fn page_body(max_width: f32, body: impl IntoElement) -> AnyElement {
+    pub fn page_body(body: impl IntoElement) -> AnyElement {
         v_flex()
             .size_full()
             .overflow_y_scrollbar()
             .child(
                 div()
-                    .px(px(40.))
+                    .px(px(PAGE_GUTTER))
                     .pt(px(32.))
                     .pb(px(56.))
-                    .child(div().max_w(px(max_width)).child(body)),
+                    .child(div().w_full().max_w(px(PAGE_MAX)).mx_auto().child(body)),
             )
             .into_any_element()
     }
 
-    fn nav_item(
+    /// A header button for one of the pages besides 主机, lit while it shows.
+    fn header_button(
         &self,
         page: Page,
         active: bool,
         icon: impl Into<gpui_component::Icon>,
-        label: &'static str,
+        tip: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        h_flex()
-            .debug_selector(move || format!("nav-{page:?}").to_lowercase())
-            .id(("nav", page as usize))
-            .gap(px(12.))
-            .h(px(40.))
-            .px(px(12.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .when(active, |d| {
-                d.bg(t::accent_soft())
-                    .text_color(t::text())
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(!active, |d| {
-                d.text_color(t::muted())
-                    .hover(|s| s.bg(t::raised()).text_color(t::text()))
-            })
-            .child(ui::icon(
-                icon,
-                18.,
-                if active { t::accent_text() } else { t::muted() },
-            ))
-            .child(label)
+        let id: SharedString = format!("nav-{page:?}").to_lowercase().into();
+        ui::icon_button(id, icon, tip)
+            .size(px(36.))
+            .when(active, |b| b.selected(true))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Screen::Main(page), cx)))
     }
 
-    fn sidebar(&self, active: Page, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match &self.gateway {
-            Some(gw) => h_flex()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .size(px(8.))
-                        .rounded_full()
-                        .bg(Self::path_color(gw.path)),
-                )
-                .child(div().font_weight(FontWeight::MEDIUM).child(gw.name.clone()))
-                .child(
-                    div()
-                        .ml_auto()
-                        .text_color(t::muted())
-                        .child(match gw.rtt_ms {
-                            Some(ms) => format!("{} · {ms} ms", gw.path.label()),
-                            None => gw.path.label().to_owned(),
-                        }),
-                ),
-            None => h_flex()
-                .gap(px(8.))
-                .text_color(t::muted())
-                .child(div().size(px(8.)).rounded_full().bg(t::subtle()))
-                .child("没连网关 · 局域网直连"),
+    /// Where the hosts come from: the gateway in use, or the home network
+    /// alone. Opens the gateway page.
+    fn gateway_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (selector, dot, label, detail) = match (&self.gateway, &self.gateway_down) {
+            (Some(gw), _) => (
+                "switch-gateway",
+                Self::path_color(gw.path),
+                format!("网关 {}", gw.name),
+                Some(match gw.rtt_ms {
+                    Some(ms) => format!("{} · {ms} ms", gw.path.label()),
+                    None => gw.path.label().to_owned(),
+                }),
+            ),
+            (None, Some((addr, _))) => (
+                "gateway-pill-down",
+                t::warn(),
+                format!("网关 {addr} 连不上"),
+                None,
+            ),
+            (None, None) => (
+                "open-gateway",
+                t::subtle(),
+                "局域网直连".to_owned(),
+                Some("连接网关".to_owned()),
+            ),
         };
-        let controller = match self.env.as_ref().map(|e| e.controller.clone()) {
-            Some(Some(pad)) => pad,
-            Some(None) => "没检测到手柄".to_owned(),
-            None => "正在检查手柄…".to_owned(),
-        };
-        v_flex()
-            .flex_none()
-            .w(px(232.))
-            .h_full()
-            .gap(px(24.))
+        let alone = self.gateway.is_none() && self.gateway_down.is_none();
+        let pill = h_flex()
+            .debug_selector(move || selector.into())
+            .id("gateway-pill")
+            .gap(px(8.))
+            .h(px(32.))
             .px(px(12.))
-            .py(px(20.))
-            .bg(t::sidebar())
-            .border_r_1()
+            .rounded_full()
+            .border_1()
+            .border_color(t::line_strong())
+            .bg(t::card())
+            .cursor_pointer()
+            .hover(|s| s.bg(t::raised()))
+            .text_size(px(13.))
+            .child(div().size(px(8.)).rounded_full().bg(dot))
+            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+            .children(detail.map(|d| div().text_color(t::muted()).child(d)))
+            .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Gateway, cx)));
+        // A second selector for "no gateway", which tests look for.
+        div()
+            .when(alone, |d| d.debug_selector(|| "gateway-empty".into()))
+            .child(pill)
+    }
+
+    /// The bar over every page but the gateway's, connecting and the
+    /// stream: the name (back to 主机) on the left; the gateway, 诊断, 关于
+    /// and 设置 on the right.
+    fn header(&self, active: Option<Page>, cx: &mut Context<Self>) -> impl IntoElement {
+        let home = active == Some(Page::Hosts);
+        let brand = h_flex()
+            .debug_selector(|| "nav-hosts".into())
+            .id("nav-hosts")
+            .gap(px(10.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .when(!home, |d| d.cursor_pointer().hover(|s| s.bg(t::raised())))
+            .when(!home, |d| {
+                d.child(ui::icon(IconName::ChevronLeft, 18., t::muted()))
+            })
+            .child(ui::app_mark(28.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(crate::APP_NAME),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx)));
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(60.))
+            .px(px(24.))
+            .gap(px(12.))
+            .border_b_1()
             .border_color(t::divider())
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .px(px(8.))
-                    .child(ui::app_mark(32.))
-                    .child(
-                        v_flex()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .line_height(px(20.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(crate::APP_NAME),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(16.))
-                                    .text_color(t::muted())
-                                    .child("PS5 弱网串流"),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(self.nav_item(
-                        Page::Hosts,
-                        active == Page::Hosts,
-                        gpui_kit_assets::IconName::Gamepad2,
-                        "主机",
-                        cx,
-                    ))
-                    .child(self.nav_item(
-                        Page::Settings,
-                        active == Page::Settings,
-                        IconName::Settings,
-                        "设置",
-                        cx,
-                    ))
-                    .child(self.nav_item(
-                        Page::Diagnostics,
-                        active == Page::Diagnostics,
-                        gpui_kit_assets::IconName::Activity,
-                        "诊断",
-                        cx,
-                    ))
-                    .child(self.nav_item(
-                        Page::About,
-                        active == Page::About,
-                        IconName::Info,
-                        "关于",
-                        cx,
-                    )),
-            )
+            .bg(t::sidebar())
+            .child(brand)
             .child(div().flex_1())
-            .child(
-                v_flex()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(10.))
-                    .bg(t::card())
-                    .border_1()
-                    .border_color(t::line())
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .child(status)
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .text_color(t::muted())
-                            .child(ui::icon(
-                                gpui_kit_assets::IconName::Gamepad2,
-                                14.,
-                                t::muted(),
-                            ))
-                            .child(controller),
-                    ),
-            )
+            .child(self.gateway_pill(cx))
+            .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(t::line_strong()))
+            .child(self.header_button(
+                Page::Diagnostics,
+                active == Some(Page::Diagnostics),
+                gpui_kit_assets::IconName::Activity,
+                "诊断",
+                cx,
+            ))
+            .child(self.header_button(
+                Page::About,
+                active == Some(Page::About),
+                IconName::Info,
+                "关于",
+                cx,
+            ))
+            .child(self.header_button(
+                Page::Settings,
+                active == Some(Page::Settings),
+                IconName::Settings,
+                "设置",
+                cx,
+            ))
     }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = match self.screen {
-            Screen::Gateway => self.render_gateway(window, cx),
             Screen::Connecting => self.render_connecting(window, cx),
             Screen::Streaming => self.render_streaming(window, cx),
             screen @ (Screen::Main(_)
-            | Screen::Pair
+            | Screen::Gateway
             | Screen::Report
             | Screen::Reports
             | Screen::RelayGuide) => {
-                // Pairing is reached from the hosts page, so its item stays lit.
+                // The report pages light 诊断, where they are reached from.
                 let (active, body) = match screen {
-                    Screen::Main(Page::Hosts) => (Page::Hosts, self.render_hosts(window, cx)),
+                    Screen::Main(Page::Hosts) => (Some(Page::Hosts), self.render_hosts(window, cx)),
                     Screen::Main(Page::Settings) => {
-                        (Page::Settings, self.render_settings(window, cx))
+                        (Some(Page::Settings), self.render_settings(window, cx))
                     }
                     Screen::Main(Page::Diagnostics) => {
-                        (Page::Diagnostics, self.render_diagnostics(window, cx))
+                        (Some(Page::Diagnostics), self.render_diagnostics(window, cx))
                     }
-                    Screen::Main(Page::About) => (Page::About, self.render_about(window, cx)),
-                    Screen::Report => (Page::Diagnostics, self.render_report(window, cx)),
-                    Screen::Reports => (Page::Diagnostics, self.render_reports(cx)),
-                    Screen::RelayGuide => (Page::Hosts, self.render_relay_guide(window, cx)),
-                    _ => (Page::Hosts, self.render_pair(window, cx)),
+                    Screen::Main(Page::About) => (Some(Page::About), self.render_about(window, cx)),
+                    Screen::Report => (Some(Page::Diagnostics), self.render_report(window, cx)),
+                    Screen::Reports => (Some(Page::Diagnostics), self.render_reports(cx)),
+                    Screen::RelayGuide => (None, self.render_relay_guide(window, cx)),
+                    Screen::Gateway => (None, self.render_gateway(window, cx)),
+                    _ => unreachable!("screens with their own layout"),
                 };
-                h_flex()
+                v_flex()
                     .size_full()
-                    .items_start()
-                    .child(self.sidebar(active, cx))
-                    .child(div().flex_1().min_w_0().h_full().child(body))
+                    .child(self.header(active, cx))
+                    .child(div().flex_1().min_h_0().w_full().child(body))
                     .into_any_element()
             }
         };
-        let dialog = match (self.takeover, &self.ended, self.forgetting) {
-            (Some(host), _, _) => Some(self.render_takeover(host, cx)),
-            (None, Some(_), _) => Some(self.render_taken_over(cx)),
-            (None, None, Some(host)) => Some(self.render_forget(host, cx)),
+        let dialog = match (self.takeover, &self.ended, self.forgetting, self.editing) {
+            (Some(host), _, _, _) => Some(self.render_takeover(host, cx)),
+            (None, Some(_), _, _) => Some(self.render_taken_over(cx)),
+            (None, None, Some(host), _) => Some(self.render_forget(host, cx)),
+            (None, None, None, Some(host)) => Some(self.render_edit(host, cx)),
+            _ if self.adding && matches!(self.screen, Screen::Main(_)) => {
+                Some(self.render_pair(window, cx))
+            }
             _ => None,
         };
         // The picture's plane follows the window from the connecting page

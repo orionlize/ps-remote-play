@@ -42,9 +42,7 @@ fn tip(text: SharedString) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyV
 impl AppView {
     pub fn render_report(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.shown_report() else {
-            return Self::page_body(
-                720.,
-                v_flex()
+            return Self::page_body(v_flex()
                     .debug_selector(|| "report-empty".into())
                     .gap(px(12.))
                     .child(back_link(self.report_back, cx))
@@ -120,7 +118,7 @@ impl AppView {
                 )
             }));
         body = body.child(report_chart(r)).child(report_table(r));
-        Self::page_body(1048., body)
+        Self::page_body(body)
     }
 }
 

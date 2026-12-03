@@ -55,15 +55,16 @@ docker compose -f deploy/docker-compose.yml logs -f ps-gateway
 
 ```sh
 ps-gateway consoles                 # 主机列表：局域网里看到的、配对过的、会话状态
-ps-gateway register --host 192.168.1.23 --account-id <PSN 账号 ID> --pin 12345678
+ps-gateway register --host 192.168.1.23 --account-id <PSN 账号 ID> --pin 12345678 [--name 客厅PS5]
 ps-gateway import                   # 把这台电脑（客户端、probe）的配对交给网关，不用再配对；--mac 只交一台
 ps-gateway wake --mac <MAC>
 ps-gateway end --mac <MAC>          # 结束这台主机的会话（包括保留中的）
 ps-gateway forget --mac <MAC>       # 删掉网关上的配对
+ps-gateway edit --mac <MAC> --name 书房PS5 --note 楼上那台   # 改主机名和备注；--note "" 删掉备注
 ps-gateway login-pin --mac <MAC> --pin 1234   # PS5 用户的登录密码，PS5 要时网关自动给；不带 --pin 是删掉
 ```
 
-- PIN 在 PS5 的“设定 → 系统 → 远程游玩 → 关联设备”里。账号 ID 的查法见 README。
+- PIN 在 PS5 的“设定 → 系统 → 远程游玩 → 关联设备”里。`--name` 是给这台 PS5 起的名字（最多 32 个字），不填就用 PS5 自己报的名字；客户端添加主机时填的名称也是这个。账号 ID 的查法见 README。
 - 网关上的配对和客户端本机的配对是两份。在网关上配对（客户端连着网关时点“配对”，或 `register`）是网关自己向 PS5 注册，PS5 的“关联设备”里会多一项。
 - 客户端已经和 PS5 配对过的话，那份配对会直接交给网关（同步）：客户端连上网关、拿到它的主机列表后，自动把本机有、网关没有的配对一台一台送过去，不用点。没同步成的（网关出错），主机页上这台 PS5 有“同步到网关”按钮，点一下再试；也可以在那台电脑上运行 `ps-gateway import --gateway <网关地址>`（读 `~/.config/ps-streaming/hosts`）。网关存下同一份密钥（连同记住的登录密码），之后两边都能用，“关联设备”里还是一项；在 PS5 上删掉这一项，两边一起失效。
   - 网关已经有这台 PS5 的配对时不覆盖，命令行加 `--replace` 才覆盖（客户端里先删掉网关的配对再点“同步到网关”）。

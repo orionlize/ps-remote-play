@@ -288,7 +288,7 @@ impl AppView {
             .child(cost)
             .child(trouble)
             .child(footer);
-        Self::page_body(820., body)
+        Self::page_body(body)
     }
 
     fn relay_section(step: Option<u32>, title: &str, content: impl IntoElement) -> gpui::Div {

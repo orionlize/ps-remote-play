@@ -273,7 +273,7 @@ impl AppView {
             .child(checks)
             .child(self.last_session(cx))
             .child(export);
-        Self::page_body(820., body)
+        Self::page_body(body)
     }
 
     /// The last session's report, one line and a way in.

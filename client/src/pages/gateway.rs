@@ -10,40 +10,16 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Disableable as _, IconName, h_flex, v_flex};
 
-use crate::app::{AppView, Page, Screen};
+use crate::app::AppView;
 use crate::theme as t;
 use crate::ui::{self, Rich, Tone};
 
 impl AppView {
     pub fn render_gateway(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let brand = h_flex()
-            .gap(px(10.))
-            .child(ui::app_mark(32.))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(crate::APP_NAME),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .child(ui::link("gateway-back", "返回主机").on_click(
-                        cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx)),
-                    )),
-            );
-
         let intro = v_flex()
-            .child(
-                div()
-                    .text_size(px(26.))
-                    .line_height(px(36.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("连接家里的网关"),
-            )
+            .child(ui::page_title("连接家里的网关"))
             .child(ui::muted("网关是放在家里、和 PS5 接在同一个局域网的常开设备，比如 NAS、软路由或迷你主机。它接住 PS5 的画面再转给你；这台电脑只要能连到网关的地址就行，在家走局域网，在外面走你自己的组网。").mt(px(8.)))
             .child(
                 h_flex().mt(px(8.)).child(
@@ -63,12 +39,7 @@ impl AppView {
                 ),
             );
 
-        let mut column = v_flex()
-            .w_full()
-            .max_w(px(640.))
-            .gap(px(20.))
-            .child(brand)
-            .child(intro);
+        let mut column = v_flex().w_full().gap(px(20.)).child(intro);
 
         if let Some(gw) = &self.gateway {
             column = column.child(ui::notice(
@@ -147,19 +118,7 @@ impl AppView {
         ));
         column = column.child(manual);
 
-        v_flex()
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_center()
-                    .px(px(16.))
-                    .pt(px(56.))
-                    .pb(px(56.))
-                    .child(column),
-            )
-            .into_any_element()
+        Self::page_body(column)
     }
 
     fn found_list(&self, cx: &mut Context<Self>) -> impl IntoElement {

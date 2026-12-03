@@ -63,6 +63,9 @@ enum Command {
         /// The 8 digits under Settings > System > Remote Play > Link Device.
         #[arg(long)]
         pin: String,
+        /// What to call the console; without it, the name it gives.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Hand this computer's pairings (the client's and probe's, under
     /// ~/.config/ps-streaming/hosts) to the gateway, so it needn't pair
@@ -90,6 +93,18 @@ enum Command {
         remote: Remote,
         #[arg(long)]
         mac: String,
+    },
+    /// Change a paired console's name or note (备注); an empty note
+    /// removes it.
+    Edit {
+        #[command(flatten)]
+        remote: Remote,
+        #[arg(long)]
+        mac: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
     },
     /// End a console's session, kept or streaming.
     End {
@@ -177,6 +192,7 @@ fn main() -> Result<()> {
             host,
             account_id,
             pin,
+            name,
         } => {
             let answer = call(
                 &remote,
@@ -184,6 +200,7 @@ fn main() -> Result<()> {
                     addr: host,
                     account_id,
                     pin,
+                    name,
                 },
                 20,
             )?;
@@ -204,6 +221,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Forget { remote, mac } => call(&remote, Request::Forget { mac }, 5).map(|_| ()),
+        Command::Edit {
+            remote,
+            mac,
+            name,
+            note,
+        } => call(&remote, Request::Edit { mac, name, note }, 5).map(|_| ()),
         Command::End { remote, mac } => call(&remote, Request::End { mac }, 5).map(|_| ()),
         Command::LoginPin { remote, mac, pin } => {
             call(&remote, Request::LoginPin { mac, pin }, 5).map(|_| ())

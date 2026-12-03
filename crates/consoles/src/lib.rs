@@ -224,9 +224,42 @@ pub fn parse_pin(text: &str) -> Option<u32> {
         .then(|| text.parse().expect("8 digits"))
 }
 
+/// The longest name a console gets, in characters.
+pub const NAME_MAX: usize = 32;
+
+/// A name typed for a console: one line, trimmed, at most `NAME_MAX`
+/// characters. None when nothing is left, which keeps the console's own.
+pub fn console_name(text: &str) -> Option<String> {
+    let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().take(NAME_MAX).collect();
+    let name = name.trim_end().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The longest note on a console, in characters.
+pub const NOTE_MAX: usize = 64;
+
+/// A note typed for a console (备注), tidied like a name: None when empty.
+pub fn console_note(text: &str) -> Option<String> {
+    let note = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note: String = note.chars().take(NOTE_MAX).collect();
+    let note = note.trim_end().to_owned();
+    (!note.is_empty()).then_some(note)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_names() {
+        assert_eq!(console_name("  客厅\n PS5 "), Some("客厅 PS5".into()));
+        assert_eq!(console_name(" \t "), None);
+        assert_eq!(
+            console_name(&"长".repeat(40)).unwrap().chars().count(),
+            NAME_MAX
+        );
+    }
 
     #[test]
     fn account_id_forms() {

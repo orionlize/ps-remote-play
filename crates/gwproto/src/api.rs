@@ -122,6 +122,9 @@ pub struct Pairing {
     /// The console user's login passcode, if remembered there.
     #[serde(default)]
     pub login_pin: Option<String>,
+    /// The user's note on the console (备注).
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl fmt::Debug for Pairing {
@@ -152,6 +155,9 @@ pub enum Request {
         /// Base64 as chiaki-ng shows it, or the numeric user ID.
         account_id: String,
         pin: String,
+        /// What to call the console; None keeps the name it gives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Keeps a pairing made elsewhere, so the gateway needn't pair again.
     /// One the gateway has already is `AlreadyPaired` unless `replace`.
@@ -162,6 +168,15 @@ pub enum Request {
     },
     Forget {
         mac: String,
+    },
+    /// Changes a paired console's name and note (备注). None keeps what
+    /// it has; an empty note removes it.
+    Edit {
+        mac: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
     },
     /// Saves the console user's login passcode with the gateway's pairing
     /// (sent when the console asks), or forgets it.
@@ -201,6 +216,9 @@ pub struct SessionInfo {
 pub struct ConsoleInfo {
     pub mac: String,
     pub name: String,
+    /// The user's note on a paired console (备注).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub addr: Option<String>,
     pub state: PowerState,
     pub paired: bool,
@@ -489,6 +507,7 @@ mod tests {
             console_pin: 0,
             addr: Some("192.168.1.23".into()),
             login_pin: Some("0427".into()),
+            note: None,
         };
         let req = Request::Import {
             pairing: p.clone(),

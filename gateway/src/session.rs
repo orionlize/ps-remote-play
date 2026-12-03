@@ -509,6 +509,9 @@ struct Session {
     last_key_request: Option<Instant>,
     /// The saved login passcode went to this console session already.
     saved_pin_tried: bool,
+    /// The console waits for the user's login passcode (`Some(incorrect)`):
+    /// a client that attaches now is asked for it, or it waits forever.
+    pin_wanted: Option<bool>,
     history: Arc<Mutex<VecDeque<Sample>>>,
     next_sample: Instant,
     live: Option<Live>,
@@ -552,6 +555,7 @@ pub fn spawn(
         measured_kbps: None,
         last_key_request: None,
         saved_pin_tried: false,
+        pin_wanted: None,
         history: history.clone(),
         next_sample: Instant::now() + SAMPLE_EVERY,
         live: None,
@@ -868,6 +872,8 @@ impl Session {
         }
         if self.connected {
             msgs.push(GatewayMsg::Connected);
+        } else if let Some(incorrect) = self.pin_wanted {
+            msgs.push(GatewayMsg::PinNeeded { incorrect });
         }
         let c = self.client.as_mut().unwrap();
         for m in &msgs {
@@ -968,7 +974,9 @@ impl Session {
             }
             ClientMsg::LoginPin { pin } => {
                 if let Some(s) = &self.source {
+                    log::info!("{}: giving the login passcode the client sent", self.mac);
                     s.set_login_pin(&pin);
+                    self.pin_wanted = None;
                 }
             }
         }
@@ -1010,6 +1018,7 @@ impl Session {
         self.generation += 1;
         self.connected = false;
         self.saved_pin_tried = false;
+        self.pin_wanted = None;
         self.header = None;
         self.audio_header = None;
         self.profile = Some(p);
@@ -1066,6 +1075,7 @@ impl Session {
             SourceEvent::Connected => {
                 log::info!("{}: the console is streaming", self.mac);
                 self.connected = true;
+                self.pin_wanted = None;
                 if let Some(c) = self.client.as_mut().filter(|c| c.welcomed) {
                     c.msg(&GatewayMsg::Connected);
                 }
@@ -1138,9 +1148,25 @@ impl Session {
                 {
                     self.saved_pin_tried = true;
                     log::info!("{}: giving the saved login passcode", self.mac);
+                    events::info(Some(&self.mac), "PS5 要登录密码，用网关记住的那个解锁".into());
                     s.set_login_pin(pin);
                     return;
                 }
+                log::info!(
+                    "{}: the console wants the login passcode{}",
+                    self.mac,
+                    if incorrect { " (the last one was wrong)" } else { "" }
+                );
+                events::info(
+                    Some(&self.mac),
+                    if incorrect {
+                        "PS5 说登录密码不对，请客户端重新输入"
+                    } else {
+                        "PS5 要登录密码，请客户端输入"
+                    }
+                    .into(),
+                );
+                self.pin_wanted = Some(incorrect);
                 if let Some(c) = self.client.as_mut().filter(|c| c.welcomed) {
                     c.msg(&GatewayMsg::PinNeeded { incorrect });
                 }

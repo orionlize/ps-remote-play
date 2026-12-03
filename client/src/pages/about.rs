@@ -162,6 +162,6 @@ impl AppView {
             .child(ui::small(
                 "本项目与 Sony Interactive Entertainment 无关。PlayStation 和 PS5 是 Sony Interactive Entertainment 的商标。",
             ));
-        Self::page_body(820., body)
+        Self::page_body(body)
     }
 }
