@@ -67,7 +67,12 @@ impl Check {
         }
     }
 
-    fn warn(id: &'static str, name: &'static str, value: impl Into<String>, advice: impl Into<String>) -> Check {
+    fn warn(
+        id: &'static str,
+        name: &'static str,
+        value: impl Into<String>,
+        advice: impl Into<String>,
+    ) -> Check {
         Check {
             level: Level::Warn,
             advice: Some(advice.into()),
@@ -126,7 +131,8 @@ pub struct Ops {
 }
 
 fn ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// When something that happened at `at` happened, by the wall clock.
@@ -170,9 +176,13 @@ impl Ops {
 /// Starts sampling, checking and pinging, for the life of the gateway.
 pub fn start(gateway: &Arc<Gateway>) -> std::io::Result<()> {
     let gw = gateway.clone();
-    std::thread::Builder::new().name("ops".into()).spawn(move || sampler(&gw))?;
+    std::thread::Builder::new()
+        .name("ops".into())
+        .spawn(move || sampler(&gw))?;
     let gw = gateway.clone();
-    std::thread::Builder::new().name("ops-ping".into()).spawn(move || pinger(&gw))?;
+    std::thread::Builder::new()
+        .name("ops-ping".into())
+        .spawn(move || pinger(&gw))?;
     Ok(())
 }
 
@@ -197,7 +207,9 @@ fn sampler(gw: &Gateway) {
             st.own_memory = sysinfo::own_memory();
             st.net = match (&iface, bytes) {
                 (Some(iface), Some((rx, tx))) => {
-                    let rate = |was: u64, is: u64, secs: f64| (is.saturating_sub(was) as f64 * 8.0 / secs / 1000.0) as u32;
+                    let rate = |was: u64, is: u64, secs: f64| {
+                        (is.saturating_sub(was) as f64 * 8.0 / secs / 1000.0) as u32
+                    };
                     let (rx_kbps, tx_kbps) = match &last_net {
                         Some((i, at, r, t)) if i == iface => {
                             let secs = now.saturating_duration_since(*at).as_secs_f64().max(0.001);
@@ -233,7 +245,10 @@ fn sampler(gw: &Gateway) {
 fn slow_readings(gw: &Gateway, iface: Option<&str>, now: Instant) {
     let addrs = sysinfo::ipv4_addrs();
     let lan_addr = iface.and_then(|i| addrs.iter().find(|(n, _)| n == i).map(|(_, a)| *a));
-    let tailnet_addr = addrs.iter().map(|(_, a)| *a).find(|a| sysinfo::is_tailnet(*a));
+    let tailnet_addr = addrs
+        .iter()
+        .map(|(_, a)| *a)
+        .find(|a| sysinfo::is_tailnet(*a));
     let drops = sysinfo::udp_rcvbuf_errors();
     let mut st = gw.ops.state();
     st.temperature = sysinfo::cpu_temperature();
@@ -290,7 +305,8 @@ fn run_checks(gw: &Gateway, now: Instant) -> Vec<Check> {
     let mut out = Vec::new();
 
     // The way to each client streaming now.
-    let streaming: Vec<&(String, Status, Vec<Sample>)> = sessions.iter().filter(|(_, s, _)| s.active(now)).collect();
+    let streaming: Vec<&(String, Status, Vec<Sample>)> =
+        sessions.iter().filter(|(_, s, _)| s.active(now)).collect();
     let derp: Vec<&str> = streaming
         .iter()
         .filter(|(_, s, _)| s.path == Some(PathHint::Derp))
@@ -348,8 +364,13 @@ fn run_checks(gw: &Gateway, now: Instant) -> Vec<Check> {
                 None => format!("{} 有线", n.iface),
             },
         ),
-        None => Check::warn("net", "网关网络", "没有默认路由", "网关连不到外面，客户端在外网时连不上它。检查网线和路由器。")
-            .level(Level::Error),
+        None => Check::warn(
+            "net",
+            "网关网络",
+            "没有默认路由",
+            "网关连不到外面，客户端在外网时连不上它。检查网线和路由器。",
+        )
+        .level(Level::Error),
     });
 
     out.push(match st.tailnet_addr {
@@ -365,11 +386,24 @@ fn run_checks(gw: &Gateway, now: Instant) -> Vec<Check> {
 
     // Discovery on the LAN.
     out.push(if !gw.directory.discovering() {
-        Check::warn("lan", "局域网发现", "没开起来", "网关找不到局域网里的 PS5，也就不能唤醒它们。看网关的日志里 discovery 的报错。")
-            .level(Level::Error)
+        Check::warn(
+            "lan",
+            "局域网发现",
+            "没开起来",
+            "网关找不到局域网里的 PS5，也就不能唤醒它们。看网关的日志里 discovery 的报错。",
+        )
+        .level(Level::Error)
     } else {
-        match gw.directory.last_answer().map(|at| now.saturating_duration_since(at)) {
-            Some(ago) if ago < QUIET_LAN => Check::ok("lan", "局域网发现", format!("正常 · {} 秒前有应答", ago.as_secs())),
+        match gw
+            .directory
+            .last_answer()
+            .map(|at| now.saturating_duration_since(at))
+        {
+            Some(ago) if ago < QUIET_LAN => Check::ok(
+                "lan",
+                "局域网发现",
+                format!("正常 · {} 秒前有应答", ago.as_secs()),
+            ),
             Some(ago) => Check::warn(
                 "lan",
                 "局域网发现",
@@ -439,7 +473,12 @@ fn run_checks(gw: &Gateway, now: Instant) -> Vec<Check> {
             "磁盘快满了，配对会存不进去。清理一下网关主机的磁盘。",
         ),
         Some((free, _)) => Check::ok("disk", "磁盘", format!("数据目录剩余 {}", bytes(free))),
-        None => Check::warn("disk", "磁盘", "读不到数据目录", format!("{} 不存在或者读不了。", gw.ops.data.display())),
+        None => Check::warn(
+            "disk",
+            "磁盘",
+            "读不到数据目录",
+            format!("{} 不存在或者读不了。", gw.ops.data.display()),
+        ),
     });
 
     out.push(match st.clock_synced {

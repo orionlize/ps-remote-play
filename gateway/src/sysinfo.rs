@@ -95,7 +95,10 @@ pub fn parse_net_dev(s: &str, iface: &str) -> Option<(u64, u64)> {
         if name.trim() != iface {
             return None;
         }
-        let v: Vec<u64> = rest.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+        let v: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|f| f.parse().ok())
+            .collect();
         Some((*v.first()?, *v.get(8)?))
     })
 }
@@ -109,7 +112,8 @@ pub fn parse_default_route(s: &str) -> Option<String> {
             let f: Vec<&str> = l.split_whitespace().collect();
             let (iface, dest, flags, metric) = (f.first()?, f.get(1)?, f.get(3)?, f.get(6)?);
             let up = u32::from_str_radix(flags, 16).ok()? & 1 != 0;
-            (*dest == "00000000" && up).then(|| (metric.parse::<u32>().unwrap_or(u32::MAX), iface.to_string()))
+            (*dest == "00000000" && up)
+                .then(|| (metric.parse::<u32>().unwrap_or(u32::MAX), iface.to_string()))
         })
         .min()
         .map(|(_, iface)| iface)
@@ -183,7 +187,10 @@ pub fn wireless(iface: &str) -> bool {
 
 /// Link speed in Mb/s, for wired links that report it.
 pub fn link_speed(iface: &str) -> Option<u32> {
-    let v: i64 = read(Path::new("/sys/class/net").join(iface).join("speed"))?.trim().parse().ok()?;
+    let v: i64 = read(Path::new("/sys/class/net").join(iface).join("speed"))?
+        .trim()
+        .parse()
+        .ok()?;
     (v > 0).then_some(v as u32)
 }
 
@@ -191,9 +198,17 @@ pub fn link_speed(iface: &str) -> Option<u32> {
 /// hwmon chips by name. A battery or a disk doesn't count.
 fn is_cpu_sensor(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["cpu", "soc", "x86_pkg_temp", "coretemp", "k10temp", "zenpower", "package"]
-        .iter()
-        .any(|k| n.contains(k))
+    [
+        "cpu",
+        "soc",
+        "x86_pkg_temp",
+        "coretemp",
+        "k10temp",
+        "zenpower",
+        "package",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
 }
 
 /// °C, the hottest CPU sensor.
@@ -205,7 +220,9 @@ pub fn cpu_temperature() -> Option<f32> {
             .filter(|t| (-40.0..150.0).contains(t))
     };
     let sensors = |dir: &str, label: &str, value: &str| -> Vec<f32> {
-        let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
         entries
             .flatten()
             .map(|e| e.path())
@@ -266,7 +283,9 @@ pub fn ipv4_addrs() -> Vec<(String, Ipv4Addr)> {
             Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
         };
         // SAFETY: ifa_name is a valid C string.
-        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
         out.push((name, addr));
     }
     // SAFETY: head came from getifaddrs and is not used afterwards.
@@ -286,7 +305,13 @@ pub fn is_tailnet(ip: Ipv4Addr) -> bool {
 /// allow those.
 pub fn ping(addrs: &[Ipv4Addr], wait: Duration) -> io::Result<HashMap<Ipv4Addr, f32>> {
     // SAFETY: plain socket(2); the descriptor is owned by the UdpSocket.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::IPPROTO_ICMP) };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::IPPROTO_ICMP,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -313,7 +338,9 @@ pub fn ping(addrs: &[Ipv4Addr], wait: Duration) -> io::Result<HashMap<Ipv4Addr, 
             break;
         }
         sock.set_read_timeout(Some(left))?;
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { break };
+        let Ok((n, _)) = sock.recv_from(&mut buf) else {
+            break;
+        };
         if n < 8 || buf[0] != 0 {
             continue;
         }
@@ -334,8 +361,17 @@ mod tests {
         let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 50 0 25 400 25 0 0 0 0 0\ncpu1 50 0 25 400 25 0 0 0 0 0\nintr 1\n";
         let (t, cores) = parse_cpu(stat).unwrap();
         assert_eq!(cores, 2);
-        assert_eq!(t, CpuTimes { busy: 150, total: 1000 });
-        let later = CpuTimes { busy: 250, total: 1400 };
+        assert_eq!(
+            t,
+            CpuTimes {
+                busy: 150,
+                total: 1000
+            }
+        );
+        let later = CpuTimes {
+            busy: 250,
+            total: 1400,
+        };
         assert_eq!(t.busy_since(later), Some(25.0));
         assert_eq!(later.busy_since(t), None);
         assert_eq!(parse_loadavg("0.42 0.30 0.20 1/123 4567\n"), Some(0.42));
@@ -343,10 +379,16 @@ mod tests {
 
     #[test]
     fn memory_files() {
-        let m = parse_meminfo("MemTotal:        3884000 kB\nMemFree:  100 kB\nMemAvailable:    2700000 kB\n").unwrap();
+        let m = parse_meminfo(
+            "MemTotal:        3884000 kB\nMemFree:  100 kB\nMemAvailable:    2700000 kB\n",
+        )
+        .unwrap();
         assert_eq!(m.total, 3884000 * 1024);
         assert_eq!(m.available, 2700000 * 1024);
-        assert_eq!(parse_vmrss("Name:\tps-gateway\nVmRSS:\t   47104 kB\n"), Some(47104 * 1024));
+        assert_eq!(
+            parse_vmrss("Name:\tps-gateway\nVmRSS:\t   47104 kB\n"),
+            Some(47104 * 1024)
+        );
     }
 
     #[test]
@@ -358,7 +400,13 @@ mod tests {
         assert_eq!(parse_default_route(route).as_deref(), Some("eth0"));
         assert_eq!(parse_default_route("Iface\tDestination\n"), None);
         let snmp = "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors\nUdp: 5601 20 0 2294 37 0\nUdpLite: InDatagrams RcvbufErrors\nUdpLite: 0 9\n";
-        assert_eq!(parse_udp_rcvbuf_errors(snmp, "Udp6InDatagrams 1\nUdp6RcvbufErrors                \t5\n"), 42);
+        assert_eq!(
+            parse_udp_rcvbuf_errors(
+                snmp,
+                "Udp6InDatagrams 1\nUdp6RcvbufErrors                \t5\n"
+            ),
+            42
+        );
         assert_eq!(parse_udp_rcvbuf_errors("", ""), 0);
         assert!(is_tailnet("100.85.155.69".parse().unwrap()));
         assert!(!is_tailnet("100.128.0.1".parse().unwrap()));

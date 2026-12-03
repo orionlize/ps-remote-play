@@ -1,8 +1,77 @@
-# ps-streaming
+# Tether for PS5
 
-PS5 Remote Play 串流方案，面向不稳定网络：延迟不累积、断线不掉会话、支持补帧。
+Tether 是一套 PS5 Remote Play 串流方案，面向不稳定网络：延迟不累积、断线不掉会话、支持补帧。
 
-目前处于 M0 预研、M1 网关开发阶段，还不能用来玩。需求见 [docs/requirements.md](docs/requirements.md)，预研进展见 [docs/m0.md](docs/m0.md)，网关部署见 [docs/gateway.md](docs/gateway.md)。
+目前处于 M0 预研、M1 网关开发阶段，是开发预览，见下面"快速开始"。需求见 [docs/requirements.md](docs/requirements.md)，预研进展见 [docs/m0.md](docs/m0.md)，网关部署见 [docs/gateway.md](docs/gateway.md)。
+
+## 快速开始
+
+目前是开发预览：在 Linux（Wayland）上能局域网直连 PS5 或经家庭网关串流，但还没在真 PS5 + 外网上完整验收过。
+
+### 1. 准备
+
+- **PS5**：在"设定 → 系统 → 远程游玩"里打开"启用远程游玩"。想从待机唤醒的话，在"设定 → 系统 → 省电 → 在待机模式中可使用的功能"里打开"保持连接到互联网"和"允许通过网络开启 PS5"。
+- **电脑**：Linux 桌面，Wayland 会话（X11 下能连上但不显示画面）；显卡驱动支持 Vulkan 1.2；最好插网线或用 5 GHz Wi-Fi。
+- **账号**：PS5 上登录的那个 PSN 账号（配对时要用它的账号 ID）。
+
+### 2. 安装
+
+**用发布包**：在 [Releases](https://github.com/orionlize/tether-ps5/releases) 下载对应架构（x86_64 或 aarch64）的包。打版本 tag 后由 CI 生成（`.github/workflows/release.yml`），目前还没发过版。
+
+| 系统 | 客户端 | 命令 |
+|---|---|---|
+| Arch Linux / Arch Linux ARM | `tether-ps5-*.pkg.tar.*` | `sudo pacman -U tether-ps5-*.pkg.tar.*` |
+| Debian 13 / Ubuntu 25.04+ | `tether-ps5_*.deb` | `sudo apt install ./tether-ps5_*.deb` |
+| Fedora | `tether-ps5-*.rpm` | 先启用 RPM Fusion（FFmpeg 要带 HEVC 解码器），再 `sudo dnf install ./tether-ps5-*.rpm` |
+
+装好后从应用菜单打开 Tether for PS5，或在终端运行 `tether`。网关的包见 [docs/gateway.md](docs/gateway.md)。
+
+**从源码构建**。先装依赖，Arch Linux：
+
+```sh
+sudo pacman -S --needed rustup clang pkgconf openssl opus ffmpeg sdl3 \
+    shaderc vulkan-icd-loader noto-fonts-cjk iw
+rustup default stable    # 客户端要 Rust 1.98+
+```
+
+其他发行版装同样的东西：Rust 1.98+、C 编译器和 libclang、pkg-config，OpenSSL、Opus、FFmpeg（libavcodec，带 HEVC 解码器）、SDL3 的开发包，`glslc` 或 `glslangValidator`，Vulkan 加载器和显卡的 Vulkan 驱动，Noto Sans CJK 字体。`iw` 可选，用来检查 Wi-Fi 省电和频段。
+
+然后构建并启动：
+
+```sh
+git clone https://github.com/orionlize/tether-ps5.git
+cd tether-ps5
+git submodule update --init third_party/chiaki-ng
+git -C third_party/chiaki-ng submodule update --init \
+    third-party/nanopb third-party/jerasure third-party/gf-complete
+cd client
+cargo run --release
+```
+
+第一次构建要编译 GPUI，几分钟到十几分钟。在 Arch 上也可以自己打包：`packaging/arch/PKGBUILD` 的注释里有步骤。
+
+### 3. 在家里直连 PS5
+
+1. 打开客户端，主机页会列出局域网里找到的 PS5。
+2. 点"配对"：用"PSN 登录获取"在浏览器里登录，把登录后跳到的网址粘回来，自动填上账号 ID（也可以手填）。再到 PS5 的"设定 → 系统 → 远程游玩 → 关联设备"拿 8 位 PIN 填进去。
+3. 配对成功后点"连接"：待机的 PS5 会先被唤醒。PS5 用户设了登录密码的话，连接页会让你输 4 位密码，可以记住。
+4. 第一帧出来后进入全屏串流。手柄（USB 或蓝牙）自动接上；没有手柄时键盘代替（方向键、Enter = ×、Backspace = ○，完整键位见下面"客户端页面"一节）。
+5. 按 Esc 打开串流菜单，看延迟、码率、丢帧，或者断开。
+
+### 4. 在外面玩：家庭网关 + Tailscale
+
+1. 在家里找一台常开的 Linux 设备（树莓派、NAS、迷你主机都行），最好和 PS5 一起插网线，按 [docs/gateway.md](docs/gateway.md) 装 `ps-gateway` 和 Tailscale。
+2. 电脑也装 Tailscale，登录同一个 tailnet。
+3. 客户端主机页点"连接网关"，在 Tailscale 设备列表里点网关的"连接"（在家时也可以直接填网关的局域网 IP）。以后启动会自动连。
+4. 本机配对过的 PS5 会自动同步到网关，不用再输 PIN。之后照常点"连接"。断开后网关会把会话保留一段时间（默认 10 分钟），回来不用重新登录。
+5. 主机页提示走的是 DERP 中继时延迟会比较高，可以按页面上的"部署指南"在国内云服务器上搭 Peer Relay。
+
+### 5. 出了问题
+
+- 诊断页做本机环境检查（网卡、Tailscale、Wi-Fi 省电、Vulkan、实时调度、手柄），不达标的会给出修复办法。
+- 每局结束会生成会话报告：每分钟延迟、每次卡顿和断线的时间和原因。在诊断页"最近一局"和"历史记录"里看。
+- "导出诊断包"把版本、系统信息和检查结果存到下载目录，可以附到 Issue 里（不含 IP 和设备名）。
+- 本地文件：配对在 `~/.config/ps-streaming/hosts/`（含密钥，别外传），设置在 `~/.config/ps-streaming/settings.json`，会话报告在 `~/.local/state/ps-streaming/reports/`。
 
 ## 结构
 
@@ -21,6 +90,8 @@ PS5 Remote Play 串流方案，面向不稳定网络：延迟不累积、断线�
 | `tools/t1bench` | T1 的画质、耗时、功耗评测 |
 | `tools/gpui-proto` | 界面原型：GPUI 窗口叠在自管的 Vulkan 视频子表面上（独立 workspace，不参与主构建） |
 | `client` | Linux 客户端：应用页面（主机、配对、设置、诊断、关于）用 GPUI + gpui-component，串流画面在自管的 Vulkan 子表面上；连上网关时经网关配对、唤醒、串流，没有网关时在局域网里直连 PS5（独立 workspace） |
+| `packaging` | 发布包：源码包脚本、Arch 的 PKGBUILD、桌面文件和图标；deb / rpm 的配置在 `client` 和 `gateway` 的 Cargo.toml 里 |
+| `.github/workflows` | CI（每次推送和 PR：构建、测试）和发版（推 `v*` tag：打 Arch、deb、rpm 包并发 Release） |
 
 ## 构建
 
@@ -143,6 +214,8 @@ PS_GATEWAY=127.0.0.1:19420 cargo test -- --ignored through_the_gateway
   - 网关建议降档时（这条路带不动当前码率）：设置里"弱网时"是"先问我"就在左上角提示，串流菜单里点"降档"；是"自动降档"就直接降并提示。
   - PS5 的登录密码：网关有存的就自动用；没有或不对时在连接页输入，勾选"记住"时存到网关上（`ps-gateway login-pin` 也能设）。
   - 设备 ID 在 `~/.config/ps-streaming/device-id`（随机生成），网关按它区分设备，同一台电脑重连不算接管。
+- 设置改了就存到 `~/.config/ps-streaming/settings.json`，下次启动照旧；文件坏了或缺项时那几项用默认值。
+- 每局串流结束（不到 5 秒的除外）生成会话报告：每分钟的估算延迟、每次卡顿和断线的时间、时长和原因（丢包、带宽不足、解码超时、网络抖动、网络中断）。报告存在 `~/.local/state/ps-streaming/reports/<日期>-<开始时间>.json`（跟 `XDG_STATE_HOME` 走），只留最近 30 局，重启后还在。诊断页"最近一局"打开最新的一份；有两局以上时旁边有"历史记录"，列出保留的每一局（时间、主机、时长、结论、平均延迟、卡顿和断线次数），点一行看那一局的报告（`client --page reports` 直接打开）。
 - 没连网关时，"连接"是局域网直连串流：待机时先唤醒，再登录 PS5，等第一帧画面上屏后进入串流（默认全屏）。1080p、HEVC，帧率跟设置里的 30 / 60 走。
   - 画面：FFmpeg 单线程软解，Vulkan 画在 GPUI 窗口上层的 Wayland 子表面上，打开串流菜单时退到下层（只支持 Wayland，X11 下能连上但不显示画面）。
   - 声音和手柄走 SDL3：第一个手柄自动接上，支持震动。没有手柄时键盘代替：方向键是十字键，Enter 是 ×，Backspace 是 ○，Q / E 是 □ / △，WASD 和 IJKL 是左右摇杆，Z / C 是 L1 / R1，1 / 3 是 L2 / R2，O 是 OPTIONS，P 是 PS 键，T 是触摸板。
@@ -156,7 +229,6 @@ PS_GATEWAY=127.0.0.1:19420 cargo test -- --ignored through_the_gateway
     - Vulkan 起不来或补帧出错时自动关掉补帧，串流照常。
   - PS5 的用户设了登录密码时，"登录 PS5"这步停下来，在连接页输入 4 位密码远程解锁（输满 4 位自动提交，PS5 等多久都不算超时）。默认勾选"在这台电脑上记住"：PS5 接受后存进本机配对记录（`login_pin`），下次自动填；PS5 说密码不对时忘掉它并重新询问。重新配对会清掉记住的密码。`probe stream` 没给 `--login-pin` 时也用它。
   - 还没有：识别 60 帧串流里的 30 帧游戏（FR-FI-04）、按温度和电量降档、直连时的断线检测（经网关时有）、egui 浮层。
-- 会话报告还是空状态（没记录会话）。设置不保存（网关地址除外）。
 - 查 Wi-Fi 省电模式要装 `iw`。
 - "导出诊断包"写到下载目录（`diag-*.txt`），目前只含版本、系统信息、检查结果和设置，不含 IP、设备名和主机名。
 - 字体用 Noto Sans CJK SC 和 Noto Sans Mono。

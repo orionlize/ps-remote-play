@@ -40,7 +40,12 @@ pub fn set_afk_timeouts(afk: u32, afk_disconnect: u32) {
 
 pub fn afk_timeouts() -> (u32, u32) {
     // SAFETY: atomic loads.
-    unsafe { (sys::ps_test_afk_timeout(), sys::ps_test_afk_timeout_disconnect()) }
+    unsafe {
+        (
+            sys::ps_test_afk_timeout(),
+            sys::ps_test_afk_timeout_disconnect(),
+        )
+    }
 }
 
 #[cfg(test)]

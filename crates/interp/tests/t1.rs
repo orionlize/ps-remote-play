@@ -461,7 +461,11 @@ fn async_gpu_pipeline_matches_sync_and_validates() {
     let f1 = moving(1.0, d, 1);
     let f2 = moving(2.0, d, 1);
     // Async upload + combined upload-and-synthesize + separate async synth.
-    assert!(t1.upload_planes_async(0, [f0.y(), f0.u(), f0.v()]).unwrap().is_none());
+    assert!(
+        t1.upload_planes_async(0, [f0.y(), f0.u(), f0.v()])
+            .unwrap()
+            .is_none()
+    );
     let prev = t1
         .upload_and_synthesize_gpu_async(1, [f1.y(), f1.u(), f1.v()], 0, 1, 0.5)
         .unwrap();
@@ -474,9 +478,7 @@ fn async_gpu_pipeline_matches_sync_and_validates() {
     // Next async synth returns the previous synth's GPU time.
     let ms1 = t1.synthesize_gpu_async(0, 1, 2.0).unwrap();
     assert!(ms1.is_some());
-    let ms2 = t1
-        .upload_planes_async(0, [f2.y(), f2.u(), f2.v()])
-        .unwrap();
+    let ms2 = t1.upload_planes_async(0, [f2.y(), f2.u(), f2.v()]).unwrap();
     assert!(ms2.is_some());
     assert!(t1.wait_idle().unwrap().is_none());
     // Mixing sync after async works cleanly.

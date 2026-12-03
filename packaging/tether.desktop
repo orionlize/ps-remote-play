@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Tether for PS5
+GenericName=PS5 Remote Play
+GenericName[zh_CN]=PS5 远程游玩
+Comment=Stream your PS5 over weak networks, at home or away
+Comment[zh_CN]=PS5 弱网串流：在家直连，在外经家庭网关
+Exec=tether
+Icon=tether
+Terminal=false
+Categories=Game;
+Keywords=PS5;PlayStation;Remote Play;streaming;
+StartupWMClass=tether

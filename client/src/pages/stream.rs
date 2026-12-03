@@ -10,7 +10,10 @@
 
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, Hsla, IntoElement, ParentElement, Styled, Window, div,
+    prelude::*, px,
+};
 use gpui_component::spinner::Spinner;
 use gpui_component::{IconName, Sizable as _, Size, h_flex, v_flex};
 
@@ -128,13 +131,16 @@ fn made(st: &StreamStats) -> Option<String> {
     })
 }
 
-/// What frame synthesis the stream got, for the menu.
-fn synthesis_label(s: stream::Synthesis) -> &'static str {
-    match s {
-        stream::Synthesis::Off => "补帧关闭",
-        stream::Synthesis::Conceal => "补帧：丢帧补偿",
-        stream::Synthesis::Double => "补帧：倍帧",
-        stream::Synthesis::Lowlat => "补帧：低延迟倍帧",
+/// What frame synthesis the stream runs right now, for the menu.
+fn synthesis_label(info: &stream::StreamInfo) -> &'static str {
+    match (info.auto_synthesis, info.synthesis) {
+        (_, stream::Synthesis::Off) => "补帧关闭",
+        (true, stream::Synthesis::Conceal) => "补帧：自动（缺帧补偿）",
+        (true, stream::Synthesis::Double) => "补帧：自动（倍帧）",
+        (true, stream::Synthesis::Lowlat) => "补帧：自动（低延迟倍帧）",
+        (false, stream::Synthesis::Conceal) => "补帧：缺帧补偿",
+        (false, stream::Synthesis::Double) => "补帧：倍帧",
+        (false, stream::Synthesis::Lowlat) => "补帧：低延迟倍帧",
     }
 }
 
@@ -305,7 +311,10 @@ impl AppView {
 
         match s.link {
             Link::Playing => {}
-            Link::Expired { played, reconnecting } => {
+            Link::Expired {
+                played,
+                reconnecting,
+            } => {
                 root = root.child(self.render_expired(s, played, reconnecting.is_some(), cx));
             }
             Link::Lost { since, .. } | Link::Resuming { since, .. } => {
@@ -313,7 +322,11 @@ impl AppView {
                 let resuming = matches!(s.link, Link::Resuming { .. });
                 let badge = hud_pill(Some(t::warn_line()))
                     .text_color(t::warn_text())
-                    .child(ui::icon(gpui_kit_assets::IconName::WifiOff, 16., t::warn_text()))
+                    .child(ui::icon(
+                        gpui_kit_assets::IconName::WifiOff,
+                        16.,
+                        t::warn_text(),
+                    ))
                     .child(format!("画面已冻结 · 断线 {}", mm_ss(cut)));
                 let panel = (cut >= PANEL_AFTER || resuming)
                     .then(|| self.render_reconnect(since, resuming, cx));
@@ -367,7 +380,7 @@ impl AppView {
                 "{via}{} · {} · {}",
                 info.path.label(),
                 stream::profile::describe(&info.profile),
-                synthesis_label(info.synthesis)
+                synthesis_label(&info)
             )
         });
         // The gateway's suggestion, when 弱网时 is 先问我.
@@ -455,7 +468,13 @@ impl AppView {
                             .child(name.to_owned()),
                     )
                     .child(ui::caption(way).text_color(t::muted()))
-                    .child(div().mt(px(4.)).font_family(t::MONO_FONT).text_size(px(13.)).child(numbers)),
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .font_family(t::MONO_FONT)
+                            .text_size(px(13.))
+                            .child(numbers),
+                    ),
             )
             .children(downgrade)
             .child(pad)
@@ -483,8 +502,9 @@ impl AppView {
                             .on_click(cx.listener(|this, _, _, cx| this.close_stream_menu(cx))),
                     )
                     .child(
-                        ui::primary_button("menu-disconnect", "断开")
-                            .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
+                        ui::primary_button("menu-disconnect", "断开").on_click(
+                            cx.listener(|this, _, window, cx| this.disconnect(window, cx)),
+                        ),
                     ),
             )
             .into_any_element()
@@ -514,7 +534,11 @@ impl AppView {
         let now = crate::app::now(cx);
         let keep = Duration::from_secs(self.settings.keep_minutes as u64 * 60);
         let left = remaining(since + keep, now);
-        let gw = self.gateway.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+        let gw = self
+            .gateway
+            .as_ref()
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
         let tries = (now.saturating_duration_since(since).as_secs() / RETRY_EVERY).max(1);
 
         let reconnect_step = if resuming {
@@ -540,7 +564,11 @@ impl AppView {
             )
         };
         let last_step = step(
-            if resuming { spinning_mark() } else { pending_mark() },
+            if resuming {
+                spinning_mark()
+            } else {
+                pending_mark()
+            },
             "从最新画面继续".into(),
             "断线期间的画面和输入都丢掉，不回放",
             !resuming,
@@ -553,26 +581,23 @@ impl AppView {
             .pt(px(16.))
             .border_t_1()
             .border_color(t::divider())
-            .child(
-                ui::caption("网络恢复后自动接上，不用操作")
-                    .text_color(t::muted()),
-            );
-        let footer = if resuming {
-            footer.child(ui::busy_row("正在恢复画面"))
-        } else {
-            footer.child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        ui::secondary_button("lost-disconnect", "断开")
-                            .on_click(cx.listener(|this, _, window, cx| this.disconnect(window, cx))),
-                    )
-                    .child(
-                        ui::secondary_button("lost-retry", "立即重试")
-                            .on_click(cx.listener(|this, _, _, cx| this.retry_link(cx))),
-                    ),
-            )
-        };
+            .child(ui::caption("网络恢复后自动接上，不用操作").text_color(t::muted()));
+        let footer =
+            if resuming {
+                footer.child(ui::busy_row("正在恢复画面"))
+            } else {
+                footer.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(ui::secondary_button("lost-disconnect", "断开").on_click(
+                            cx.listener(|this, _, window, cx| this.disconnect(window, cx)),
+                        ))
+                        .child(
+                            ui::secondary_button("lost-retry", "立即重试")
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_link(cx))),
+                        ),
+                )
+            };
 
         v_flex()
             .id("reconnect-panel")
@@ -586,8 +611,7 @@ impl AppView {
             .border_1()
             .border_color(t::line_strong())
             .child(ui::dialog_header(
-                ui::icon_tile(gpui_kit_assets::IconName::WifiOff, 40., t::warn())
-                    .bg(t::warn_bg()),
+                ui::icon_tile(gpui_kit_assets::IconName::WifiOff, 40., t::warn()).bg(t::warn_bg()),
                 "网络断了，正在后台重连",
                 "游戏还在 PS5 上运行，网关替你保着会话。",
             ))
@@ -612,7 +636,11 @@ impl AppView {
                     .child(
                         v_flex()
                             .min_w_0()
-                            .child(div().font_weight(FontWeight::MEDIUM).child("网关还会保留会话"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("网关还会保留会话"),
+                            )
                             .child(
                                 ui::caption("这段时间里连回来约 1 秒出画，不用重新握手")
                                     .text_color(t::muted()),
@@ -625,7 +653,10 @@ impl AppView {
                     .child(step(
                         done_mark(),
                         "按键已全部松开".into(),
-                        &format!("断流 {} ms 时摇杆回中，PS5 上不会卡键", self.settings.cut_ms),
+                        &format!(
+                            "断流 {} ms 时摇杆回中，PS5 上不会卡键",
+                            self.settings.cut_ms
+                        ),
                         false,
                     ))
                     .child(reconnect_step)
@@ -650,40 +681,49 @@ impl AppView {
                 .flex_1()
                 .min_w(px(100.))
                 .child(ui::caption(label))
-                .child(div().mt(px(2.)).font_weight(FontWeight::MEDIUM).child(value))
-        };
-        let actions = if reconnecting {
-            h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .child(ui::busy_row(format!("正在连接{name}，建立新会话")))
                 .child(
-                    ui::secondary_button("expired-cancel", "取消")
-                        .on_click(cx.listener(|this, _, window, cx| this.reconnect(false, window, cx))),
-                )
-        } else {
-            h_flex()
-                .gap(px(8.))
-                .child(
-                    ui::link("expired-report", "看这局报告")
-                        .text_size(px(13.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.end_stream(Screen::Report, window, cx)
-                        })),
-                )
-                .child(div().flex_1())
-                .child(ui::secondary_button("expired-hosts", "回到主机").on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.end_stream(Screen::Main(Page::Hosts), window, cx)
-                    }),
-                ))
-                .child(
-                    ui::primary_button("expired-reconnect", "重新连接")
-                        .h(px(36.))
-                        .px(px(16.))
-                        .on_click(cx.listener(|this, _, window, cx| this.reconnect(true, window, cx))),
+                    div()
+                        .mt(px(2.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(value),
                 )
         };
+        let actions =
+            if reconnecting {
+                h_flex()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(ui::busy_row(format!("正在连接{name}，建立新会话")))
+                    .child(ui::secondary_button("expired-cancel", "取消").on_click(
+                        cx.listener(|this, _, window, cx| this.reconnect(false, window, cx)),
+                    ))
+            } else {
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        ui::link("expired-report", "看这局报告")
+                            .text_size(px(13.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.end_stream(Screen::Report, window, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        ui::secondary_button("expired-hosts", "回到主机").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.end_stream(Screen::Main(Page::Hosts), window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        ui::primary_button("expired-reconnect", "重新连接")
+                            .h(px(36.))
+                            .px(px(16.))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.reconnect(true, window, cx)),
+                            ),
+                    )
+            };
         ui::dialog(
             "expired",
             480.,
@@ -714,15 +754,16 @@ impl AppView {
                         ),
                 )
                 .child(
-                    ui::dot_label("网络已恢复。重新连接要和 PS5 重新握手，约 5–10 秒。", t::ok())
-                        .text_size(px(13.)),
+                    ui::dot_label(
+                        "网络已恢复。重新连接要和 PS5 重新握手，约 5–10 秒。",
+                        t::ok(),
+                    )
+                    .text_size(px(13.)),
                 )
                 .child(actions)
-                .child(
-                    ui::caption(format!(
-                        "保留时长在「设置 → 网络与断线 → 断开后保持会话」里改，现在是 {keep} 分钟。"
-                    )),
-                ),
+                .child(ui::caption(format!(
+                    "保留时长在「设置 → 网络与断线 → 断开后保持会话」里改，现在是 {keep} 分钟。"
+                ))),
         )
         .into_any_element()
     }

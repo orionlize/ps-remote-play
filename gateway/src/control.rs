@@ -54,7 +54,9 @@ fn connection(conn: TcpStream, gateway: &Gateway) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn);
     loop {
         let mut line = Vec::new();
-        let n = (&mut reader).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut line)?;
+        let n = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
         if n == 0 {
             return Ok(());
         }

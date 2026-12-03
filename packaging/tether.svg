@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- SPDX-License-Identifier: AGPL-3.0-only. The sidebar's mark (ui::app_mark). -->
+  <rect width="256" height="256" rx="64" fill="#2F6AE0"/>
+  <rect x="55.04" y="163.84" width="23.04" height="35.84" rx="4" fill="#fff"/>
+  <rect x="96.00" y="133.12" width="23.04" height="66.56" rx="4" fill="#fff"/>
+  <rect x="136.96" y="102.40" width="23.04" height="97.28" rx="4" fill="#fff"/>
+  <rect x="177.92" y="71.68" width="23.04" height="128.00" rx="4" fill="#fff"/>
+</svg>

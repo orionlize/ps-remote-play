@@ -19,6 +19,7 @@ pub mod keys;
 mod native;
 mod ping;
 pub mod profile;
+pub mod stalls;
 mod synth;
 mod usage;
 pub mod video;
@@ -32,15 +33,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use chiaki::Log;
 use chiaki::controller::{Button, ControllerState};
-use chiaki::session::{AudioHeader, Event, Handler, Session, SessionConfig, VideoProfile, VideoSample};
+use chiaki::session::{
+    AudioHeader, Event, Handler, Session, SessionConfig, VideoProfile, VideoSample,
+};
 
-use native::{DecodeError, Decoded, Decoder, Opus, Sdl};
 pub use gateway::{Device, InUse, Via, refused};
-pub use profile::{Path, Quality};
 pub use hud::Hud;
-pub use synth::Synthesis;
-pub use video::Surface;
+use native::{DecodeError, Decoded, Decoder, Opus, Sdl};
+pub use profile::{Path, Quality};
+pub use synth::{AutoSample, AutoSynth, SynthMode, Synthesis};
 use video::Plane;
+pub use video::Surface;
 
 /// What the app asks for.
 pub struct StreamRequest {
@@ -49,9 +52,10 @@ pub struct StreamRequest {
     pub quality: Quality,
     /// The most the jitter buffer may hold the picture back.
     pub jitter_cap: Duration,
-    /// Frame synthesis as asked for; doubling needs a screen at least twice
-    /// the stream's frame rate, or is taken down to concealing.
-    pub synthesis: Synthesis,
+    /// FEC parity policy on the gateway link.
+    pub protection: gwproto::api::Protection,
+    /// Frame synthesis mode as asked for in Settings.
+    pub synthesis: SynthMode,
     pub display_hz: u32,
     /// Where to show the picture; None decodes without showing (X11, tests).
     pub surface: Option<Surface>,
@@ -73,8 +77,10 @@ pub struct StreamInfo {
     pub path: Path,
     pub profile: VideoProfile,
     pub mtu: Option<u32>,
-    /// What synthesis the stream got.
+    /// What synthesis the stream runs right now.
     pub synthesis: Synthesis,
+    /// True when `synthesis` is dynamically managed by `SynthMode::Auto`.
+    pub auto_synthesis: bool,
     /// Through the gateway: `path` is the way to it, and `profile` what it
     /// asked the console for (it may change: a step down, a rejoined
     /// session's own).
@@ -208,6 +214,11 @@ pub trait Stream: Send + Sync {
     /// Through a gateway: when this stream is dropped, end the console
     /// session too instead of leaving the gateway to keep it.
     fn end_session(&self) {}
+    /// The stalls worked out since the last call; with `all`, the ones
+    /// still waiting for late marks too.
+    fn stalls(&self, _all: bool) -> Vec<stalls::Gap> {
+        Vec::new()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -253,6 +264,8 @@ impl Upstream {
 
 struct Shared {
     info: Mutex<StreamInfo>,
+    synth_mode: SynthMode,
+    auto_synth: Mutex<Option<AutoSynth>>,
     events: Mutex<Vec<StreamEvent>>,
     plane: Arc<Plane>,
     showing: bool,
@@ -299,6 +312,31 @@ impl Shared {
         lock(&self.events).push(e);
     }
 
+    /// Updates the active profile (e.g. from the gateway) and immediately
+    /// refreshes `plane.synthesis` for the new frame rate / bitrate.
+    fn update_profile(&self, profile: VideoProfile) {
+        lock(&self.info).profile = profile;
+        if !self.showing || self.synth_mode == SynthMode::Off {
+            return;
+        }
+        let hz = self.plane.display_hz();
+        let next = match lock(&self.auto_synth).as_mut() {
+            Some(auto) => auto.observe(AutoSample {
+                display_hz: hz,
+                fps: profile.max_fps,
+                profile_kbps: profile.bitrate_kbps,
+                rtt_ms: None,
+                mbps: 0.0,
+                frames_flowing: false,
+                overuse: false,
+                synth_make_ms: None,
+            }),
+            None => self.synth_mode.initial(hz, profile.max_fps, false),
+        };
+        self.plane.set_synthesis(next);
+        lock(&self.info).synthesis = next;
+    }
+
     /// Sends the merged keyboard and gamepad state if it changed.
     fn send_input(&self, change: impl FnOnce(&mut Input)) {
         let mut input = lock(&self.input);
@@ -316,6 +354,13 @@ impl Shared {
         }
     }
 
+    /// `n` frames lost on the way.
+    fn frames_lost(&self, n: u64) {
+        self.lost.fetch_add(n, Ordering::Relaxed);
+        self.plane
+            .note(stalls::Mark::Lost(n.min(u32::MAX as u64) as u32));
+    }
+
     /// Hands a sample to the decoder; false if it has no room (the caller
     /// reports the frame lost).
     fn queue(&self, decode: &SyncSender<Sample>, bytes: &[&[u8]], frame_index: u16) -> bool {
@@ -327,6 +372,7 @@ impl Shared {
         match decode.try_send(Sample { data, frame_index }) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => true,
             Err(TrySendError::Full(_)) => {
+                self.plane.note(stalls::Mark::Overrun);
                 if self.overrun.fetch_add(1, Ordering::Relaxed) == 0 {
                     log::warn!("the decoder falls behind; dropping frames");
                 }
@@ -376,6 +422,8 @@ const DECODE_QUEUE: usize = 8;
 /// chiaki's 100 KiB holds a few frames at most; over a tunnel they come in
 /// bunches. Linux doubles the request and caps it at net.core.rmem_max.
 const RECV_BUFFER: u32 = 2 << 20;
+/// A picture that takes longer than this to decode holds up the next one.
+const SLOW_DECODE: Duration = Duration::from_millis(20);
 /// At most one keyframe request this often after decode errors.
 const IDR_EVERY: Duration = Duration::from_millis(500);
 
@@ -415,9 +463,10 @@ impl Handler for Sink {
 
     fn video(&mut self, sample: VideoSample<'_>) -> bool {
         let s = &self.shared;
-        s.bytes.fetch_add(sample.data.len() as u64, Ordering::Relaxed);
+        s.bytes
+            .fetch_add(sample.data.len() as u64, Ordering::Relaxed);
         if sample.frames_lost > 0 {
-            s.lost.fetch_add(sample.frames_lost as u64, Ordering::Relaxed);
+            s.frames_lost(sample.frames_lost as u64);
         }
         // Without room it's reported as corrupt: the console repairs the
         // references.
@@ -471,8 +520,15 @@ fn decode_thread(shared: Arc<Shared>, samples: Receiver<Sample>, mut decoder: De
                 if s.showing {
                     s.plane.publish(&pic, seq);
                 }
+                let took = t.elapsed();
+                if took > SLOW_DECODE {
+                    s.plane.note(stalls::Mark::SlowDecode(took));
+                }
+                if !s.showing {
+                    s.plane.note_shown();
+                }
                 s.decode_ns
-                    .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    .fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
                 s.decoded.fetch_add(1, Ordering::Release);
             }
             Ok(Decoded::Nothing) => {}
@@ -596,15 +652,21 @@ impl Pipeline {
             format!("FFmpeg has no {codec} decoder; install an FFmpeg build with it")
         })?;
         let (to_decoder, samples) = std::sync::mpsc::sync_channel(DECODE_QUEUE);
+        let plane = Arc::new(Plane::new(
+            info.profile.max_fps,
+            req.jitter_cap,
+            info.synthesis,
+            expect,
+        ));
+        plane.set_display_hz(req.display_hz);
+        let auto_synth = (req.surface.is_some() && req.synthesis == SynthMode::Auto)
+            .then(|| AutoSynth::new(info.synthesis));
         let shared = Arc::new(Shared {
             info: Mutex::new(info),
+            synth_mode: req.synthesis,
+            auto_synth: Mutex::new(auto_synth),
             events: Mutex::default(),
-            plane: Arc::new(Plane::new(
-                info.profile.max_fps,
-                req.jitter_cap,
-                info.synthesis,
-                expect,
-            )),
+            plane,
             showing: req.surface.is_some(),
             upstream: Mutex::default(),
             input: Mutex::default(),
@@ -684,7 +746,10 @@ impl LiveStream {
     pub fn start(req: StreamRequest, reach: Reach, log: Arc<Log>) -> Result<LiveStream> {
         let saved = consoles::store::load(&req.mac)?;
         let profile = profile::pick(reach.path, req.quality);
-        let synthesis = req.synthesis.on_screen(req.display_hz, profile.max_fps);
+        let weak_start = reach.path == Path::TsDerp || profile.bitrate_kbps < 8_000;
+        let synthesis = req
+            .synthesis
+            .initial(req.display_hz, profile.max_fps, weak_start);
         let mut config = SessionConfig::new(req.addr.clone(), saved.host.clone(), profile);
         config.mtu = reach.mtu;
         config.recv_buffer = Some(RECV_BUFFER);
@@ -692,7 +757,12 @@ impl LiveStream {
             path: reach.path,
             profile,
             mtu: reach.mtu,
-            synthesis: if req.surface.is_some() { synthesis } else { Synthesis::Off },
+            synthesis: if req.surface.is_some() {
+                synthesis
+            } else {
+                Synthesis::Off
+            },
+            auto_synthesis: req.surface.is_some() && req.synthesis == SynthMode::Auto,
             gateway: false,
         };
         let pipeline = Pipeline::new(&req, info, Some((profile.width, profile.height)))?;
@@ -769,13 +839,20 @@ impl Stream for LiveStream {
             decoded: s.decoded.load(Ordering::Relaxed),
             decode_ns: s.decode_ns.load(Ordering::Relaxed),
         };
-        // Through a gateway, the link measures the round trip.
-        if let Some(Upstream::Gateway(g)) = lock(&s.upstream).as_ref()
-            && let Some(rtt) = g.rtt()
-        {
-            *lock(&s.rtt) = Some((rtt, now.at));
+        // Through a gateway, the link measures the round trip and overuse.
+        let mut overuse = false;
+        if let Some(Upstream::Gateway(g)) = lock(&s.upstream).as_ref() {
+            let (rtt, over) = g.link_health();
+            overuse = over;
+            if over {
+                s.plane.note(stalls::Mark::Overuse);
+            }
+            if let Some(rtt) = rtt {
+                *lock(&s.rtt) = Some((rtt, now.at));
+            }
         }
-        let synthesis = lock(&s.info).synthesis;
+        let info_now = *lock(&s.info);
+        let synthesis = info_now.synthesis;
         let mut last = lock(&s.last);
         let secs = now.at.duration_since(last.at).as_secs_f32().max(1e-3);
         let pictures = now.decoded.saturating_sub(last.decoded);
@@ -800,15 +877,34 @@ impl Stream for LiveStream {
             rtt_ms: lock(&s.rtt)
                 .filter(|&(_, at)| now.at.saturating_duration_since(at) < RTT_STALE)
                 .map(|(rtt, _)| rtt.as_secs_f32() * 1000.0),
-            made_share: (synthesis != Synthesis::Off).then(|| {
-                now.made.saturating_sub(last.made) as f32 / shown.max(1) as f32
-            }),
+            made_share: (synthesis != Synthesis::Off)
+                .then(|| now.made.saturating_sub(last.made) as f32 / shown.max(1) as f32),
             ..StreamStats::default()
         };
         if synthesis != Synthesis::Off {
             let (delay, make) = s.plane.synth_cost();
             stats.synth_delay_ms = Some(delay.as_secs_f32() * 1000.0);
             stats.synth_make_ms = make.map(|m| m.as_secs_f32() * 1000.0);
+        }
+        if s.showing && s.synth_mode != SynthMode::Off {
+            let hz = s.plane.display_hz();
+            let next = match lock(&s.auto_synth).as_mut() {
+                Some(auto) => auto.observe(AutoSample {
+                    display_hz: hz,
+                    fps: info_now.profile.max_fps,
+                    profile_kbps: info_now.profile.bitrate_kbps,
+                    rtt_ms: stats.rtt_ms,
+                    mbps: stats.mbps,
+                    frames_flowing: stats.width > 0,
+                    overuse,
+                    synth_make_ms: stats.synth_make_ms,
+                }),
+                None => s.synth_mode.initial(hz, info_now.profile.max_fps, false),
+            };
+            if next != synthesis {
+                s.plane.set_synthesis(next);
+                lock(&s.info).synthesis = next;
+            }
         }
         let u = lock(&s.usage).sample();
         stats.cpu = u.cpu;
@@ -822,6 +918,10 @@ impl Stream for LiveStream {
 
     fn set_hud(&self, hud: Option<Hud>) {
         self.shared.plane.set_hud(hud);
+    }
+
+    fn stalls(&self, all: bool) -> Vec<stalls::Gap> {
+        lock(&self.shared.plane.stalls).take(Instant::now(), all)
     }
 
     fn set_login_pin(&self, pin: &str) {
@@ -910,7 +1010,11 @@ mod tests {
         let addr = saved.addr.clone().expect("paired at an address");
         let route = consoles::route::to(&addr).unwrap();
         let reach = Reach {
-            path: if route.via == consoles::route::Via::Lan { Path::Lan } else { Path::Tailscale },
+            path: if route.via == consoles::route::Via::Lan {
+                Path::Lan
+            } else {
+                Path::Tailscale
+            },
             mtu: route.chiaki_mtu(),
         };
         let req = StreamRequest {
@@ -918,7 +1022,8 @@ mod tests {
             addr,
             quality: Quality::default(),
             jitter_cap: Duration::from_millis(50),
-            synthesis: Synthesis::Conceal,
+            protection: gwproto::api::Protection::Adaptive,
+            synthesis: SynthMode::Conceal,
             display_hz: 60,
             surface: None,
             via: None,
@@ -937,10 +1042,15 @@ mod tests {
         let audio = lock(&stream.shared.audio_spec).is_some();
         let speakers = lock(&stream.shared.audio).is_some();
         drop(stream);
-        eprintln!("events {seen:?}\nstats {stats:?}\naudio header {audio}, speakers open {speakers}");
+        eprintln!(
+            "events {seen:?}\nstats {stats:?}\naudio header {audio}, speakers open {speakers}"
+        );
         assert!(seen.contains(&StreamEvent::Connected), "{seen:?}");
         assert!(seen.contains(&StreamEvent::FirstFrame), "{seen:?}");
-        assert!(!seen.iter().any(|e| matches!(e, StreamEvent::Ended(_))), "{seen:?}");
+        assert!(
+            !seen.iter().any(|e| matches!(e, StreamEvent::Ended(_))),
+            "{seen:?}"
+        );
         assert!(stats.width > 0 && stats.height > 0, "{stats:?}");
         assert!(audio);
     }

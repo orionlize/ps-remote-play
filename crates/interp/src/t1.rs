@@ -1323,12 +1323,7 @@ impl T1 {
         }
     }
 
-    fn copy_in(
-        &mut self,
-        slot: usize,
-        planes: [&[u8]; 3],
-        pyramid: bool,
-    ) -> Result<UploadStats> {
+    fn copy_in(&mut self, slot: usize, planes: [&[u8]; 3], pyramid: bool) -> Result<UploadStats> {
         ensure!(slot < self.slots.len(), "no slot {slot}");
         self.check_planes([planes[0].len(), planes[1].len(), planes[2].len()])?;
         let cmd = self.begin()?;
@@ -1555,7 +1550,8 @@ impl T1 {
                 Bind::Buffer(self.prev.buf.buffer),
                 Bind::Buffer(field.buf.buffer),
             ];
-            let idx = (usize::from(i == 0) << 2) | (usize::from(extrap) << 1) | usize::from(use_sparse);
+            let idx =
+                (usize::from(i == 0) << 2) | (usize::from(extrap) << 1) | usize::from(use_sparse);
             let me_pipe = &self.me[idx];
             self.dispatch(
                 cmd,

@@ -82,7 +82,11 @@ impl AppView {
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(t::muted())
-                            .child(if self.gateway.is_some() { "网关发现" } else { "在局域网发现" }),
+                            .child(if self.gateway.is_some() {
+                                "网关发现"
+                            } else {
+                                "在局域网发现"
+                            }),
                     )
                     .when(!locked, |d| {
                         d.on_click(cx.listener(move |this, _, _, cx| {
@@ -138,9 +142,7 @@ impl AppView {
                 ),
             );
         }
-        let section = || {
-            ui::card().gap(px(12.)).p(px(20.))
-        };
+        let section = || ui::card().gap(px(12.)).p(px(20.));
         let pick = section().child(ui::step_title(1, "选择主机")).child(hosts);
 
         // 2. Account ID.
@@ -167,9 +169,9 @@ impl AppView {
                         ui::secondary_button("psn-login", "用 PSN 登录获取")
                             .icon(IconName::ExternalLink)
                             .disabled(locked || psn_busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_psn_login(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_psn_login(window, cx)),
+                            ),
                     ),
             );
         if let Some((filled, _)) = &self.pair.psn.filled {
@@ -244,9 +246,9 @@ impl AppView {
 
         let to_hosts = cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx));
         let buttons = match &self.pair.stage {
-            PairStage::Done(_) => h_flex().child(
-                ui::primary_button("pair-done", "回到主机").on_click(to_hosts),
-            ),
+            PairStage::Done(_) => {
+                h_flex().child(ui::primary_button("pair-done", "回到主机").on_click(to_hosts))
+            }
             stage => {
                 let label = match stage {
                     PairStage::Busy => "正在配对…",
@@ -305,12 +307,19 @@ impl AppView {
                         ),
                     )
                     .child(
-                        ui::secondary_button("psn-fetch", if busy { "正在获取…" } else { "获取账号 ID" })
-                            .loading(busy)
-                            .disabled(locked || busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.fetch_psn_account(window, cx)
-                            })),
+                        ui::secondary_button(
+                            "psn-fetch",
+                            if busy {
+                                "正在获取…"
+                            } else {
+                                "获取账号 ID"
+                            },
+                        )
+                        .loading(busy)
+                        .disabled(locked || busy)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.fetch_psn_account(window, cx)),
+                        ),
                     ),
             )
             .child(
@@ -320,12 +329,12 @@ impl AppView {
                     .gap_y(px(4.))
                     .text_size(px(13.))
                     .child(div().text_color(t::muted()).child("浏览器没打开？"))
-                    .child(ui::link("psn-copy-url", "复制登录网址").on_click(cx.listener(
-                        |this, _, window, cx| this.copy(&psn::login_url(), window, cx),
-                    )))
-                    .child(ui::link("psn-reopen", "重新打开").on_click(cx.listener(
-                        |this, _, window, cx| this.open_psn_login(window, cx),
-                    )))
+                    .child(ui::link("psn-copy-url", "复制登录网址").on_click(
+                        cx.listener(|this, _, window, cx| this.copy(&psn::login_url(), window, cx)),
+                    ))
+                    .child(ui::link("psn-reopen", "重新打开").on_click(
+                        cx.listener(|this, _, window, cx| this.open_psn_login(window, cx)),
+                    ))
                     .child(
                         ui::link("psn-cancel", "取消")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_psn_login(cx))),

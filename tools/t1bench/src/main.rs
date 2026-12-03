@@ -509,7 +509,9 @@ fn eval(args: &EvalArgs) -> Result<()> {
 
     let what = match args.mode {
         Mode::Interp => "interp, t = 0.5: odd frames rebuilt from their neighbours".to_owned(),
-        Mode::Lowlat => "lowlat, t = 1.5: odd frames predicted from the two even frames before".to_owned(),
+        Mode::Lowlat => {
+            "lowlat, t = 1.5: odd frames predicted from the two even frames before".to_owned()
+        }
         Mode::Extrap => format!(
             "extrap, t = {}: frame k+{} predicted from k-1 and k",
             1 + args.ahead,

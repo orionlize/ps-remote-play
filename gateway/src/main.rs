@@ -35,7 +35,10 @@ use crate::directory::Directory;
 use crate::gateway::{Config, Gateway};
 
 #[derive(Parser)]
-#[command(version, about = "Home gateway for PS5 Remote Play over unsteady networks")]
+#[command(
+    version,
+    about = "Home gateway for PS5 Remote Play over unsteady networks"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -159,8 +162,10 @@ fn main() -> Result<()> {
                     c.addr.unwrap_or_else(|| "?".into()),
                     if c.paired { "paired" } else { "not paired" },
                     match c.session {
-                        Some(s) if s.attached => format!(", streaming to {} for {} s", s.device_name, s.seconds),
-                        Some(s) => format!(", session kept for {} s more", s.kept_left.unwrap_or(0)),
+                        Some(s) if s.attached =>
+                            format!(", streaming to {} for {} s", s.device_name, s.seconds),
+                        Some(s) =>
+                            format!(", session kept for {} s more", s.kept_left.unwrap_or(0)),
                         None => String::new(),
                     }
                 );
@@ -173,13 +178,25 @@ fn main() -> Result<()> {
             account_id,
             pin,
         } => {
-            let answer = call(&remote, Request::Register { addr: host, account_id, pin }, 20)?;
+            let answer = call(
+                &remote,
+                Request::Register {
+                    addr: host,
+                    account_id,
+                    pin,
+                },
+                20,
+            )?;
             if let Response::Registered { mac, name } = answer {
                 println!("paired with {name} ({mac})");
             }
             Ok(())
         }
-        Command::Import { remote, mac, replace } => import(&remote, mac.as_deref(), replace),
+        Command::Import {
+            remote,
+            mac,
+            replace,
+        } => import(&remote, mac.as_deref(), replace),
         Command::Wake { remote, mac } => {
             if let Response::Woke { ms } = call(&remote, Request::Wake { mac }, 40)? {
                 println!("ready after {ms} ms");
@@ -188,12 +205,15 @@ fn main() -> Result<()> {
         }
         Command::Forget { remote, mac } => call(&remote, Request::Forget { mac }, 5).map(|_| ()),
         Command::End { remote, mac } => call(&remote, Request::End { mac }, 5).map(|_| ()),
-        Command::LoginPin { remote, mac, pin } => call(&remote, Request::LoginPin { mac, pin }, 5).map(|_| ()),
+        Command::LoginPin { remote, mac, pin } => {
+            call(&remote, Request::LoginPin { mac, pin }, 5).map(|_| ())
+        }
     }
 }
 
 fn call(remote: &Remote, req: Request, timeout_secs: u64) -> Result<Response> {
-    let addr = api::resolve(&remote.gateway).with_context(|| format!("resolving {}", remote.gateway))?;
+    let addr =
+        api::resolve(&remote.gateway).with_context(|| format!("resolving {}", remote.gateway))?;
     let answer = api::call(addr, &req, Duration::from_secs(timeout_secs))
         .with_context(|| format!("asking the gateway at {addr}"))?;
     if let Response::Error { message, .. } = &answer {
@@ -221,7 +241,11 @@ fn import(remote: &Remote, mac: Option<&str>, replace: bool) -> Result<()> {
             Ok(_) => println!("{name} ({mac}): the gateway has it now"),
             Err(e) => {
                 failed += 1;
-                let hint = if e.to_string().contains("already paired") { " (--replace overwrites it)" } else { "" };
+                let hint = if e.to_string().contains("already paired") {
+                    " (--replace overwrites it)"
+                } else {
+                    ""
+                };
                 eprintln!("{name} ({mac}): {e:#}{hint}");
             }
         }
@@ -261,8 +285,10 @@ fn run(args: RunArgs) -> Result<()> {
     let log = Arc::new(chiaki::Log::new());
     let store = Store::at(settings.data.join("hosts"));
     let directory = Directory::start(store, &log)?;
-    let udp = media::bind_udp(settings.port).with_context(|| format!("binding UDP port {}", settings.port))?;
-    let tcp = control::bind(settings.port).with_context(|| format!("binding TCP port {}", settings.port))?;
+    let udp = media::bind_udp(settings.port)
+        .with_context(|| format!("binding UDP port {}", settings.port))?;
+    let tcp = control::bind(settings.port)
+        .with_context(|| format!("binding TCP port {}", settings.port))?;
     let media = media::Media::new(udp);
     let gateway = Arc::new(Gateway::new(
         Config {
@@ -282,7 +308,11 @@ fn run(args: RunArgs) -> Result<()> {
         settings.port,
         settings.data.display(),
         settings.keep_minutes,
-        if settings.fake_console { ", with FAKE-PS5" } else { "" }
+        if settings.fake_console {
+            ", with FAKE-PS5"
+        } else {
+            ""
+        }
     );
     let paired = gateway.directory.store.list().map_or(0, |l| l.len());
     events::info(

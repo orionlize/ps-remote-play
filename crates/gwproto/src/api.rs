@@ -143,7 +143,9 @@ pub enum Request {
     Hello,
     Consoles,
     /// Wakes a paired console and waits until it's ready.
-    Wake { mac: String },
+    Wake {
+        mac: String,
+    },
     /// Pairs with a console ("Link Device"); the keys stay on the gateway.
     Register {
         addr: String,
@@ -158,13 +160,20 @@ pub enum Request {
         #[serde(default)]
         replace: bool,
     },
-    Forget { mac: String },
+    Forget {
+        mac: String,
+    },
     /// Saves the console user's login passcode with the gateway's pairing
     /// (sent when the console asks), or forgets it.
-    LoginPin { mac: String, pin: Option<String> },
+    LoginPin {
+        mac: String,
+        pin: Option<String>,
+    },
     Stream(StreamRequest),
     /// Ends a console's session, kept or not.
-    End { mac: String },
+    End {
+        mac: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,26 +293,46 @@ pub enum GatewayMsg {
     Connected,
     /// Parameter sets for the decoder (hex), before the frames that need
     /// them; sent again to each new client.
-    CodecHeader { hex: String },
+    CodecHeader {
+        hex: String,
+    },
     AudioHeader {
         channels: u8,
         bits: u8,
         rate: u32,
         frame_size: u32,
     },
-    Rumble { left: u8, right: u8 },
+    Rumble {
+        left: u8,
+        right: u8,
+    },
     /// The console asks for its PSN login passcode.
-    PinNeeded { incorrect: bool },
+    PinNeeded {
+        incorrect: bool,
+    },
     /// A bandwidth probe is coming: `count` datagrams under `id`.
-    Probe { id: u16, count: u16, kbps: u32 },
+    Probe {
+        id: u16,
+        count: u16,
+        kbps: u32,
+    },
     /// The way can't carry the stream; a lower profile would (FR-NET-04).
-    SuggestDowngrade { to: Profile, measured_kbps: u32 },
+    SuggestDowngrade {
+        to: Profile,
+        measured_kbps: u32,
+    },
     /// The console session is restarting at a new profile.
-    Rebuilding { to: Profile },
+    Rebuilding {
+        to: Profile,
+    },
     /// The console session is over.
-    Ended { reason: Option<String> },
+    Ended {
+        reason: Option<String>,
+    },
     /// Another device took the console.
-    TakenOver { by: String },
+    TakenOver {
+        by: String,
+    },
 }
 
 /// Client → gateway, inside the stream.
@@ -312,13 +341,22 @@ pub enum GatewayMsg {
 pub enum ClientMsg {
     /// Frames (the gateway's numbers) that won't be shown: tell the console
     /// so it stops referencing them.
-    Lost { first: u32, last: u32 },
+    Lost {
+        first: u32,
+        last: u32,
+    },
     /// Nothing decodes until a keyframe.
     Keyframe,
-    ProbeResult { id: u16, kbps: u32, loss: f32 },
+    ProbeResult {
+        id: u16,
+        kbps: u32,
+        loss: f32,
+    },
     /// Restart the console session at this profile.
     Rebuild(ProfileRequest),
-    LoginPin { pin: String },
+    LoginPin {
+        pin: String,
+    },
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
@@ -382,11 +420,13 @@ pub fn call(addr: SocketAddr, req: &Request, timeout: Duration) -> io::Result<Re
     decode(&answer).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unexpected answer: {}", String::from_utf8_lossy(&answer).trim()),
+            format!(
+                "unexpected answer: {}",
+                String::from_utf8_lossy(&answer).trim()
+            ),
         )
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -395,7 +435,12 @@ mod tests {
     #[test]
     fn requests_read_as_documented() {
         let r: Request = serde_json::from_str(r#"{"op":"wake","mac":"aabbccddeeff"}"#).unwrap();
-        assert_eq!(r, Request::Wake { mac: "aabbccddeeff".into() });
+        assert_eq!(
+            r,
+            Request::Wake {
+                mac: "aabbccddeeff".into()
+            }
+        );
         let r: Request = serde_json::from_str(
             r#"{"op":"stream","mac":"m","device_id":"d","device_name":"laptop","path":"derp"}"#,
         )
@@ -413,7 +458,9 @@ mod tests {
     fn messages_round_trip() {
         for m in [
             GatewayMsg::Connected,
-            GatewayMsg::CodecHeader { hex: hex(&[0, 0, 0, 1, 0x40]) },
+            GatewayMsg::CodecHeader {
+                hex: hex(&[0, 0, 0, 1, 0x40]),
+            },
             GatewayMsg::Profile(Profile {
                 width: 1920,
                 height: 1080,
@@ -453,7 +500,10 @@ mod tests {
             assert!(!shown.contains(secret), "{shown}");
         }
         let line = String::from_utf8(encode(&req)).unwrap();
-        assert!(line.starts_with(r#"{"op":"import","pairing":{"mac":"aabbccddeeff""#), "{line}");
+        assert!(
+            line.starts_with(r#"{"op":"import","pairing":{"mac":"aabbccddeeff""#),
+            "{line}"
+        );
         assert_eq!(decode::<Request>(line.as_bytes()), Some(req));
         // Older senders leave out what has a default.
         let bare = r#"{"op":"import","pairing":{"mac":"m","name":"n","target":1,"regist_key":"k","rp_key_type":2,"rp_key":"r","console_pin":0}}"#;
@@ -466,15 +516,24 @@ mod tests {
 
     #[test]
     fn hex_round_trips() {
-        assert_eq!(unhex(&hex(&[0, 1, 0xab, 0xff])), Some(vec![0, 1, 0xab, 0xff]));
+        assert_eq!(
+            unhex(&hex(&[0, 1, 0xab, 0xff])),
+            Some(vec![0, 1, 0xab, 0xff])
+        );
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex("zz"), None);
     }
 
     #[test]
     fn addresses_get_the_default_port() {
-        assert_eq!(resolve("127.0.0.1").unwrap(), "127.0.0.1:9420".parse().unwrap());
-        assert_eq!(resolve("127.0.0.1:80").unwrap(), "127.0.0.1:80".parse().unwrap());
+        assert_eq!(
+            resolve("127.0.0.1").unwrap(),
+            "127.0.0.1:9420".parse().unwrap()
+        );
+        assert_eq!(
+            resolve("127.0.0.1:80").unwrap(),
+            "127.0.0.1:80".parse().unwrap()
+        );
         assert_eq!(resolve("::1").unwrap(), "[::1]:9420".parse().unwrap());
         assert_eq!(resolve("[::1]:7").unwrap(), "[::1]:7".parse().unwrap());
     }

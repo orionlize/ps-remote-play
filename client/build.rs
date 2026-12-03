@@ -71,10 +71,18 @@ fn git(args: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn main() {
-    native();
-    shaders();
-    let commit =git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+/// A release's source tarball has no `.git`: `packaging/source-tarball.sh`
+/// writes the commit and its date to `.source-commit` at its root instead.
+/// It wins over git, which in an unpacked tarball may answer for whatever
+/// repository the build happens inside (an AUR checkout, say).
+fn tarball_commit() -> Option<(String, String)> {
+    let text = std::fs::read_to_string("../.source-commit").ok()?;
+    let mut words = text.split_whitespace();
+    Some((words.next()?.to_owned(), words.next()?.to_owned()))
+}
+
+fn git_commit() -> (String, String) {
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
     // The commit's date, not the build's, so the string is reproducible.
     let date = git(&["log", "-1", "--format=%cs"]).unwrap_or_else(|| "unknown".into());
     let dirty = Command::new("git")
@@ -83,7 +91,23 @@ fn main() {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| !o.stdout.is_empty());
-    let commit = if dirty { format!("{commit}-dirty") } else { commit };
+    let commit = if dirty {
+        format!("{commit}-dirty")
+    } else {
+        commit
+    };
+    (commit, date)
+}
+
+fn main() {
+    native();
+    shaders();
+    let (commit, date) = tarball_commit().unwrap_or_else(git_commit);
+    // Packages give the release's version (from the tag); else Cargo.toml's.
+    let version = std::env::var("TETHER_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
     // cc and pkg-config print rerun-if-env-changed, which turns off cargo's
     // default of rerunning on any change in the package; so watch the whole
     // package, which is often enough for an informational string (in a
@@ -91,6 +115,12 @@ fn main() {
     for path in ["src", "csrc", "shaders", "build.rs", "Cargo.toml"] {
         println!("cargo:rerun-if-changed={path}");
     }
+    // Only if there is one: a missing path would rerun this every build.
+    if Path::new("../.source-commit").exists() {
+        println!("cargo:rerun-if-changed=../.source-commit");
+    }
+    println!("cargo:rerun-if-env-changed=TETHER_VERSION");
+    println!("cargo:rustc-env=CLIENT_VERSION={version}");
     println!("cargo:rustc-env=CLIENT_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=CLIENT_GIT_DATE={date}");
 }

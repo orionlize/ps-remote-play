@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.98"
 license = "AGPL-3.0-only"
 publish = false
+homepage = "https://github.com/orionlize/tether-ps5"
 build = "build.rs"
 
 # Its own workspace, like tools/gpui-proto, so the main build never pulls in
@@ -33,6 +34,8 @@ gwproto = { path = "../crates/gwproto" }
 psn = { path = "../crates/psn" }
 # T1 frame synthesis (Vulkan compute).
 interp = { path = "../crates/interp" }
+# Settings and session reports kept on disk.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 env_logger = "0.11"
 libc = "0.2"
@@ -58,3 +61,40 @@ gpui-component = { version = "=0.11.0", features = ["test-support"] }
 opt-level = 1
 [profile.dev.package."*"]
 opt-level = 2
+
+# Packages (README, 安装): `cargo deb` on Debian/Ubuntu,
+# `cargo generate-rpm` on Fedora; the release workflow sets the version.
+[package.metadata.deb]
+name = "tether-ps5"
+maintainer = "orionlize <orionlize@users.noreply.github.com>"
+copyright = "Tether for PS5 contributors"
+license-file = ["../LICENSE", "0"]
+section = "games"
+extended-description = """\
+Tether for PS5 plays a PS5 over Remote Play on weak networks: directly on \
+the home LAN, or from outside through a home gateway (tether-ps5-gateway) \
+over Tailscale."""
+# Vulkan is loaded at run time, so dpkg-shlibdeps cannot see it.
+depends = "$auto, libvulkan1, fonts-noto-cjk"
+recommends = "mesa-vulkan-drivers"
+suggests = "iw, tailscale"
+assets = [
+    ["target/release/client", "usr/bin/tether", "755"],
+    ["../packaging/tether.desktop", "usr/share/applications/tether.desktop", "644"],
+    ["../packaging/tether.svg", "usr/share/icons/hicolor/scalable/apps/tether.svg", "644"],
+    ["../README.md", "usr/share/doc/tether-ps5/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "tether-ps5"
+summary = "PS5 Remote Play over weak networks: the Linux client"
+assets = [
+    { source = "target/release/client", dest = "/usr/bin/tether", mode = "755" },
+    { source = "../packaging/tether.desktop", dest = "/usr/share/applications/tether.desktop", mode = "644" },
+    { source = "../packaging/tether.svg", dest = "/usr/share/icons/hicolor/scalable/apps/tether.svg", mode = "644" },
+    { source = "../README.md", dest = "/usr/share/doc/tether-ps5/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+vulkan-loader = "*"
+google-noto-sans-cjk-fonts = "*"

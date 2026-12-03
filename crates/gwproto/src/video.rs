@@ -340,7 +340,10 @@ pub struct Frame {
 pub enum VideoOut {
     Frame(Frame),
     /// Frames given up at their deadline, `first..=last`.
-    Lost { first: u32, last: u32 },
+    Lost {
+        first: u32,
+        last: u32,
+    },
 }
 
 struct BlockAsm {
@@ -535,7 +538,9 @@ impl VideoReceiver {
     /// say it exists.
     fn due(&self, n: u32) -> Option<Instant> {
         match self.frames.get(&n) {
-            Some(f) if f.flags & FRAME_KEY != 0 => Some(f.first_seen + self.deadline * KEY_DEADLINE_FACTOR),
+            Some(f) if f.flags & FRAME_KEY != 0 => {
+                Some(f.first_seen + self.deadline * KEY_DEADLINE_FACTOR)
+            }
             Some(f) => Some(f.first_seen + self.deadline),
             None => self
                 .frames
@@ -723,7 +728,9 @@ mod tests {
     use crate::wire::{Header, Kind, Writer};
 
     fn frame_bytes(len: usize, seed: u8) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
     }
 
     /// Sends shards through the wire format, as the real thing does.
@@ -776,7 +783,9 @@ mod tests {
         let out = rx.poll(t);
         assert_eq!(out.len(), 4);
         for (i, o) in out.iter().enumerate() {
-            let VideoOut::Frame(f) = o else { panic!("{o:?}") };
+            let VideoOut::Frame(f) = o else {
+                panic!("{o:?}")
+            };
             assert_eq!(f.frame, i as u32);
             assert_eq!(f.ps5_index, 100 + i as u16);
             assert_eq!(f.data, frames[i]);
@@ -799,7 +808,15 @@ mod tests {
         shards.retain(|s| !s.data.is_empty());
         deliver(&mut rx, &shards, t);
         let out = rx.poll(t);
-        assert_eq!(out, vec![VideoOut::Frame(Frame { frame: 0, ps5_index: 7, flags: 0, data })]);
+        assert_eq!(
+            out,
+            vec![VideoOut::Frame(Frame {
+                frame: 0,
+                ps5_index: 7,
+                flags: 0,
+                data
+            })]
+        );
         assert_eq!(rx.stats().fec_blocks, 1);
         assert!(rx.nacks(t, 10).is_empty());
     }
@@ -819,7 +836,14 @@ mod tests {
         deliver(&mut rx, &next, t + ms(16));
         assert_eq!(rx.poll(t + ms(20)), vec![]);
         let nacks = rx.nacks(t + ms(20), 10);
-        assert_eq!(nacks, vec![Nack { frame: 0, block: 0, have: 17 }]);
+        assert_eq!(
+            nacks,
+            vec![Nack {
+                frame: 0,
+                block: 0,
+                have: 17
+            }]
+        );
         // Asked once a round trip, not every tick.
         assert!(rx.nacks(t + ms(25), 10).is_empty());
         let repair = tx.repair(nacks[0], ms(10), t + ms(30));
@@ -830,7 +854,15 @@ mod tests {
         deliver(&mut rx, &repair, t + ms(40));
         let out = rx.poll(t + ms(40));
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0], VideoOut::Frame(Frame { frame: 0, ps5_index: 1, flags: 0, data }));
+        assert_eq!(
+            out[0],
+            VideoOut::Frame(Frame {
+                frame: 0,
+                ps5_index: 1,
+                flags: 0,
+                data
+            })
+        );
         assert_eq!(rx.stats().repaired_blocks, 1);
     }
 
@@ -846,7 +878,11 @@ mod tests {
         deliver(&mut rx, &second, t + ms(16));
         assert_eq!(
             rx.nacks(t + ms(17), 10),
-            vec![Nack { frame: 0, block: WHOLE_FRAME, have: 0 }]
+            vec![Nack {
+                frame: 0,
+                block: WHOLE_FRAME,
+                have: 0
+            }]
         );
         // The repair would be too late now: no more asking.
         assert!(rx.nacks(t + ms(48), 10).is_empty());
@@ -856,7 +892,9 @@ mod tests {
         let out = rx.poll(t + ms(56));
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], VideoOut::Lost { first: 0, last: 0 });
-        let VideoOut::Frame(f) = &out[1] else { panic!() };
+        let VideoOut::Frame(f) = &out[1] else {
+            panic!()
+        };
         assert_eq!(f.frame, 1);
         assert_eq!(rx.stats().lost_frames, 1);
     }
@@ -880,7 +918,9 @@ mod tests {
         deliver(&mut rx, &repair, t + ms(10));
         let out = rx.poll(t + ms(10));
         assert_eq!(out.len(), 2);
-        let VideoOut::Frame(f) = &out[0] else { panic!() };
+        let VideoOut::Frame(f) = &out[0] else {
+            panic!()
+        };
         assert_eq!(f.data, data);
         assert_eq!(f.flags, FRAME_KEY);
     }
@@ -897,7 +937,14 @@ mod tests {
         deliver(&mut rx, &shards[..5], t);
         assert!(rx.nacks(t + ms(10), 10).is_empty());
         // Nothing for a good while and nothing after it: its tail is lost.
-        assert_eq!(rx.nacks(t + TAIL_WAIT, 10), vec![Nack { frame: 0, block: 0, have: 5 }]);
+        assert_eq!(
+            rx.nacks(t + TAIL_WAIT, 10),
+            vec![Nack {
+                frame: 0,
+                block: 0,
+                have: 5
+            }]
+        );
     }
 
     #[test]
@@ -929,7 +976,11 @@ mod tests {
         tx.frame(&frame_bytes(3000, 0), 0, 0, t);
         tx.frame(&frame_bytes(3000, 1), 1, 0, t);
         tx.forget(0);
-        let whole = |frame| Nack { frame, block: WHOLE_FRAME, have: 0 };
+        let whole = |frame| Nack {
+            frame,
+            block: WHOLE_FRAME,
+            have: 0,
+        };
         assert!(tx.repair(whole(0), Duration::ZERO, t).is_empty());
         assert_eq!(tx.ps5_index(0), None);
         assert!(!tx.repair(whole(1), Duration::ZERO, t).is_empty());
@@ -950,7 +1001,9 @@ mod tests {
         deliver(&mut rx, &shards[50..], t + ms(120));
         let out = rx.poll(t + ms(120));
         assert_eq!(out.len(), 1);
-        let VideoOut::Frame(f) = &out[0] else { panic!() };
+        let VideoOut::Frame(f) = &out[0] else {
+            panic!()
+        };
         assert_eq!(f.data, key);
     }
 
@@ -975,7 +1028,11 @@ mod tests {
         let mut tx = VideoSender::new(0.0);
         let data = frame_bytes(64 * SHARD_LEN, 0);
         tx.frame(&data, 0, 0, t);
-        let nack = Nack { frame: 0, block: 0, have: 0 };
+        let nack = Nack {
+            frame: 0,
+            block: 0,
+            have: 0,
+        };
         let mut all = Vec::new();
         for i in 0..4 {
             all.extend(tx.repair(nack, Duration::ZERO, t + Duration::from_millis(i)));
@@ -987,7 +1044,9 @@ mod tests {
         let mut rx = VideoReceiver::new(Duration::from_millis(30));
         deliver(&mut rx, &all[180..], t);
         let out = rx.poll(t);
-        let VideoOut::Frame(f) = &out[0] else { panic!() };
+        let VideoOut::Frame(f) = &out[0] else {
+            panic!()
+        };
         assert_eq!(f.data, data);
     }
 }

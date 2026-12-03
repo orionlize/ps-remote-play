@@ -31,16 +31,32 @@ pub struct RawPad {
 unsafe extern "C" {
     fn psn_decoder_open(hevc: c_int) -> *mut c_void;
     fn psn_decoder_close(d: *mut c_void);
-    fn psn_decoder_decode(d: *mut c_void, data: *const u8, len: usize, out: *mut RawPicture) -> c_int;
+    fn psn_decoder_decode(
+        d: *mut c_void,
+        data: *const u8,
+        len: usize,
+        out: *mut RawPicture,
+    ) -> c_int;
 
     fn psn_opus_open(rate: c_int, channels: c_int) -> *mut c_void;
-    fn psn_opus_decode(d: *mut c_void, data: *const u8, len: c_int, pcm: *mut i16, max_frame: c_int) -> c_int;
+    fn psn_opus_decode(
+        d: *mut c_void,
+        data: *const u8,
+        len: c_int,
+        pcm: *mut i16,
+        max_frame: c_int,
+    ) -> c_int;
     fn psn_opus_close(d: *mut c_void);
 
     fn psn_sdl_init() -> c_int;
     fn psn_sdl_quit();
     fn psn_sdl_error() -> *const c_char;
-    fn psn_pad_poll(timeout_ms: c_int, out: *mut RawPad, name: *mut c_char, name_len: usize) -> c_int;
+    fn psn_pad_poll(
+        timeout_ms: c_int,
+        out: *mut RawPad,
+        name: *mut c_char,
+        name_len: usize,
+    ) -> c_int;
     fn psn_pad_rumble(left: u8, right: u8);
     fn psn_audio_open(rate: c_int, channels: c_int) -> *mut c_void;
     fn psn_audio_put(s: *mut c_void, pcm: *const i16, bytes: c_int, max_queued: c_int) -> bool;
@@ -109,7 +125,8 @@ impl Decoder {
         };
         // SAFETY: the decoder is live; sample is readable for its length; raw
         // is written only on success.
-        let r = unsafe { psn_decoder_decode(self.0.as_ptr(), sample.as_ptr(), sample.len(), &mut raw) };
+        let r =
+            unsafe { psn_decoder_decode(self.0.as_ptr(), sample.as_ptr(), sample.len(), &mut raw) };
         match r {
             0 => Ok(Decoded::Nothing),
             1 if raw.width <= 0 || raw.height <= 0 => Ok(Decoded::Nothing),

@@ -96,7 +96,10 @@ mod tests {
     #[test]
     fn held_keys_make_one_pad() {
         let p = pad(["enter", "w", "d", "1"]);
-        let cross = Button::ALL.iter().position(|&b| b == Button::Cross).unwrap();
+        let cross = Button::ALL
+            .iter()
+            .position(|&b| b == Button::Cross)
+            .unwrap();
         assert_eq!(p.buttons, 1 << cross);
         assert_eq!(p.left, (FULL, -FULL));
         assert_eq!(p.l2, 255);

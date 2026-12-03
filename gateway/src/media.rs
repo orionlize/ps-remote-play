@@ -120,11 +120,13 @@ impl Media {
                 None if header.kind != wire::Kind::Bye => {
                     // A stale attachment (expired, taken over, or from before
                     // a restart): say so, at most a few times a second.
-                    let recent = last_bye
-                        .get(&from)
-                        .is_some_and(|t| at.saturating_duration_since(*t) < Duration::from_millis(250));
+                    let recent = last_bye.get(&from).is_some_and(|t| {
+                        at.saturating_duration_since(*t) < Duration::from_millis(250)
+                    });
                     if !recent {
-                        last_bye.retain(|_, t| at.saturating_duration_since(*t) < Duration::from_secs(10));
+                        last_bye.retain(|_, t| {
+                            at.saturating_duration_since(*t) < Duration::from_secs(10)
+                        });
                         last_bye.insert(from, at);
                         let mut w = Writer::default();
                         let bye = w.write(
@@ -171,7 +173,17 @@ mod tests {
 
     #[test]
     fn only_home_and_tailnet_peers() {
-        for ok in ["192.168.3.12", "10.1.2.3", "172.16.0.1", "100.85.155.69", "127.0.0.1", "::1", "fd7a:115c:a1e0::1", "::ffff:192.168.1.2", "fe80::1"] {
+        for ok in [
+            "192.168.3.12",
+            "10.1.2.3",
+            "172.16.0.1",
+            "100.85.155.69",
+            "127.0.0.1",
+            "::1",
+            "fd7a:115c:a1e0::1",
+            "::ffff:192.168.1.2",
+            "fe80::1",
+        ] {
             assert!(allowed_peer(ok.parse().unwrap()), "{ok}");
         }
         for no in ["8.8.8.8", "100.128.0.1", "2001:4860::1", "::ffff:1.1.1.1"] {

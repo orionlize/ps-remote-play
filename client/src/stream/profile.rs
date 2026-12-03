@@ -135,10 +135,13 @@ mod tests {
 
     #[test]
     fn odd_bitrates_keep_a_decimal() {
-        let p = pick(Path::Lan, Quality {
-            kbps: Some(7_500),
-            ..Quality::default()
-        });
+        let p = pick(
+            Path::Lan,
+            Quality {
+                kbps: Some(7_500),
+                ..Quality::default()
+            },
+        );
         assert_eq!(describe(&p), "1080p · 60 帧 · 7.5 Mbps · HEVC");
     }
 }

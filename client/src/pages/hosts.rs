@@ -3,8 +3,10 @@
 //! for each other console paired or found on the home network. Artboard
 //! "Main".
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
-use gpui_component::select::Select;
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*,
+    px,
+};
 use gpui_component::{Disableable as _, IconName, h_flex, v_flex};
 
 use crate::app::{AppView, Page, Screen};
@@ -43,7 +45,11 @@ impl AppView {
                     .child(
                         ui::secondary_button(
                             "rediscover",
-                            if rediscovering { "正在发现…" } else { "重新发现" },
+                            if rediscovering {
+                                "正在发现…"
+                            } else {
+                                "重新发现"
+                            },
                         )
                         .icon(IconName::RefreshCw)
                         .loading(rediscovering)
@@ -113,9 +119,9 @@ impl AppView {
                     .child(ui::section_title(title))
                     .child(ui::muted(hint))
                     .child(h_flex().child(
-                        ui::primary_button("pair-first", "配对新主机").on_click(cx.listener(
-                            |this, _, window, cx| this.open_pair(None, window, cx),
-                        )),
+                        ui::primary_button("pair-first", "配对新主机").on_click(
+                            cx.listener(|this, _, window, cx| this.open_pair(None, window, cx)),
+                        ),
                     )),
             ),
         };
@@ -208,7 +214,11 @@ impl AppView {
                     .flex_1()
                     .min_w(px(260.))
                     .gap(px(12.))
-                    .child(ui::icon_tile(gpui_kit_assets::IconName::Server, 40., t::muted()))
+                    .child(ui::icon_tile(
+                        gpui_kit_assets::IconName::Server,
+                        40.,
+                        t::muted(),
+                    ))
                     .child(
                         v_flex()
                             .min_w_0()
@@ -234,11 +244,7 @@ impl AppView {
                     .flex_wrap()
                     .gap_x(px(32.))
                     .gap_y(px(8.))
-                    .child(ui::stat(
-                        "Tailscale 路径",
-                        gw.path.label(),
-                        Self::path_color(gw.path),
-                    ))
+                    .child(ui::stat("线路", gw.path.label(), Self::path_color(gw.path)))
                     .child(ui::stat(
                         "往返延迟",
                         gw.rtt_ms.map_or("--".to_owned(), |ms| format!("{ms} ms")),
@@ -291,17 +297,15 @@ impl AppView {
                 .on_click(cx.listener(move |this, _, window, cx| this.open_forget(ix, window, cx))),
         );
         if h.in_use_by.is_some() {
-            return actions.child(primary(("takeover", ix), "接管").on_click(cx.listener(
-                move |this, _, window, cx| this.open_takeover(ix, window, cx),
-            )));
+            return actions.child(primary(("takeover", ix), "接管").on_click(
+                cx.listener(move |this, _, window, cx| this.open_takeover(ix, window, cx)),
+            ));
         }
         if h.kept_until.is_some() {
             return actions
-                .child(
-                    secondary(("end-session", ix), "结束会话").on_click(cx.listener(
-                        move |this, _, window, cx| this.end_kept(ix, window, cx),
-                    )),
-                )
+                .child(secondary(("end-session", ix), "结束会话").on_click(
+                    cx.listener(move |this, _, window, cx| this.end_kept(ix, window, cx)),
+                ))
                 .child(
                     primary(("resume", ix), "继续串流")
                         .icon(IconName::Play)
@@ -311,11 +315,16 @@ impl AppView {
         match h.power {
             Power::Standby => actions
                 .child(
-                    secondary(("wake", ix), if waking { "正在唤醒…" } else { "仅唤醒" })
-                        .loading(waking)
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.wake(ix, window, cx)),
-                        ),
+                    secondary(
+                        ("wake", ix),
+                        if waking {
+                            "正在唤醒…"
+                        } else {
+                            "仅唤醒"
+                        },
+                    )
+                    .loading(waking)
+                    .on_click(cx.listener(move |this, _, window, cx| this.wake(ix, window, cx))),
                 )
                 .child(
                     primary(("wake-connect", ix), "唤醒并连接")
@@ -345,7 +354,12 @@ impl AppView {
         }
     }
 
-    fn host_card(&self, ix: usize, gw: Option<&Gateway>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn host_card(
+        &self,
+        ix: usize,
+        gw: Option<&Gateway>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let h = &self.hosts[ix];
         let (label, fg, bg) = self.host_state(ix);
         let mut meta = if h.addr.is_empty() {
@@ -360,7 +374,11 @@ impl AppView {
             .flex_wrap()
             .items_start()
             .gap(px(16.))
-            .child(ui::icon_tile(gpui_kit_assets::IconName::Gamepad2, 56., t::text()))
+            .child(ui::icon_tile(
+                gpui_kit_assets::IconName::Gamepad2,
+                56.,
+                t::text(),
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -422,9 +440,12 @@ impl AppView {
         };
 
         let (profile, hint) = recommended(gw);
-        let preset = h.preset.unwrap_or(self.settings.preset);
-        let interp = h.interp.unwrap_or(self.settings.interp);
-        let preset_ix = Preset::ALL.iter().position(|&p| p == preset).unwrap_or(1);
+        let preset_name = if self.settings.is_customized() {
+            format!("{}（已微调）", self.settings.preset.label())
+        } else {
+            self.settings.preset.label().to_owned()
+        };
+        let interp = self.settings.interp;
         let well = || ui::well().flex_1().min_w(px(240.));
         let wells = div()
             .flex()
@@ -435,35 +456,38 @@ impl AppView {
                     .child(ui::caption("推荐档位"))
                     .child(div().font_weight(FontWeight::MEDIUM).child(profile))
                     .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(t::muted())
+                            .child(hint),
+                    ),
+            )
+            .child(
+                well()
+                    .child(ui::caption("串流设置（全局）"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!(
+                        "{preset_name} · {}",
+                        self.settings.quality_summary()
+                    )))
+                    .child(
                         h_flex()
                             .flex_wrap()
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(t::muted())
-                            .child(format!("{hint} · "))
-                            .child(ui::link("change-profile", "更改").on_click(cx.listener(
-                                |this, _, _, cx| this.go(Screen::Main(Page::Settings), cx),
-                            ))),
+                            .child("所有 PS5 共用 · ")
+                            .child(
+                                ui::link("change-profile", "去设置更改").on_click(cx.listener(
+                                    |this, _, _, cx| this.go(Screen::Main(Page::Settings), cx),
+                                )),
+                            ),
                     ),
             )
             .child(
                 well()
-                    .gap(px(8.))
-                    .child(ui::caption("串流预设（本主机）"))
-                    .child(ui::segmented(
-                        "host-preset",
-                        &Preset::ALL.map(|p| p.label()),
-                        preset_ix,
-                        cx.listener(move |this, i: &usize, _, cx| {
-                            this.hosts[ix].preset = Some(Preset::ALL[*i]);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                well()
-                    .child(ui::caption("补帧（本主机）"))
-                    .child(Select::new(&self.inputs.host_interp).menu_width(px(220.)))
+                    .child(ui::caption("补帧（全局）"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(interp.label()))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -497,17 +521,24 @@ impl AppView {
             self.host_actions(ix, 36., cx).into_any_element()
         } else if h.local_pairing {
             let this_one = self.busy.syncing.is_some() && self.busy.syncing == h.mac;
-            ui::secondary_button(("sync-host", ix), if this_one { "正在同步…" } else { "同步到网关" })
-                .loading(this_one)
-                .disabled(self.busy.syncing.is_some() && !this_one)
-                .tooltip("把这台电脑上的配对交给网关保存，网关不用再和 PS5 配对一次")
-                .on_click(cx.listener(move |this, _, window, cx| this.sync_pairing(ix, window, cx)))
-                .into_any_element()
+            ui::secondary_button(
+                ("sync-host", ix),
+                if this_one {
+                    "正在同步…"
+                } else {
+                    "同步到网关"
+                },
+            )
+            .loading(this_one)
+            .disabled(self.busy.syncing.is_some() && !this_one)
+            .tooltip("把这台电脑上的配对交给网关保存，网关不用再和 PS5 配对一次")
+            .on_click(cx.listener(move |this, _, window, cx| this.sync_pairing(ix, window, cx)))
+            .into_any_element()
         } else {
             ui::secondary_button(("pair-host", ix), "配对")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_pair(Some(ix), window, cx)
-                }))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_pair(Some(ix), window, cx)),
+                )
                 .into_any_element()
         };
         ui::card()
@@ -518,7 +549,11 @@ impl AppView {
             .gap_y(px(12.))
             .px(px(20.))
             .py(px(16.))
-            .child(ui::icon_tile(gpui_kit_assets::IconName::Gamepad2, 40., t::muted()))
+            .child(ui::icon_tile(
+                gpui_kit_assets::IconName::Gamepad2,
+                40.,
+                t::muted(),
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -571,7 +606,9 @@ impl AppView {
                 ui::primary_button("takeover-confirm", "接管")
                     .h(px(36.))
                     .px(px(16.))
-                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_takeover(ix, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_takeover(ix, window, cx)
+                    })),
             );
         ui::dialog(
             "takeover",
@@ -651,7 +688,7 @@ impl AppView {
                                 .text_size(px(13.))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ended = None;
-                                    this.go(Screen::Report, cx);
+                                    this.open_report(0, Screen::Main(Page::Diagnostics), cx);
                                 })),
                         )
                         .child(div().flex_1())
@@ -723,11 +760,9 @@ impl AppView {
                             ui::secondary_button("forget-cancel", "取消")
                                 .on_click(cx.listener(|this, _, _, cx| this.close_forget(cx))),
                         )
-                        .child(
-                            ui::danger_button("forget-confirm", "删除").on_click(cx.listener(
-                                |this, _, window, cx| this.confirm_forget(window, cx),
-                            )),
-                        ),
+                        .child(ui::danger_button("forget-confirm", "删除").on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_forget(window, cx)),
+                        )),
                 ),
         )
         .track_focus(&self.dialog_focus)

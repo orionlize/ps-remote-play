@@ -18,9 +18,9 @@ use chiaki::session::{
     VideoSample,
 };
 
-use gwproto::annexb;
 use crate::console::{self, ConsoleArgs};
 use crate::sigint;
+use gwproto::annexb;
 
 #[derive(clap::Args)]
 pub struct StreamArgs {
@@ -185,7 +185,10 @@ pub fn run(args: StreamArgs) -> Result<()> {
     if let Some(bitrate) = args.bitrate {
         video.bitrate_kbps = bitrate;
     }
-    let login_pin = args.login_pin.clone().or_else(|| target.saved.login_pin.clone());
+    let login_pin = args
+        .login_pin
+        .clone()
+        .or_else(|| target.saved.login_pin.clone());
     let mut config = SessionConfig::new(target.addr.clone(), target.saved.host.clone(), video);
     config.auto_downgrade = !args.no_downgrade;
     config.idr_on_fec_failure = args.idr_on_fec_failure;
@@ -208,7 +211,9 @@ pub fn run(args: StreamArgs) -> Result<()> {
     };
     println!(
         "mtu       {}",
-        config.mtu.map_or("searched by chiaki".into(), |m| format!("{m} (preset)"))
+        config
+            .mtu
+            .map_or("searched by chiaki".into(), |m| format!("{m} (preset)"))
     );
     let seconds = Duration::try_from_secs_f64(args.seconds).context("invalid --seconds")?;
 

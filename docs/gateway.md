@@ -8,9 +8,23 @@
 
 ## 安装
 
-两种方式选一种。两种都用宿主机网络：发现和唤醒 PS5 要在局域网里广播。
+三种方式选一种。都用宿主机网络：发现和唤醒 PS5 要在局域网里广播。
 
-### systemd
+### 发布包
+
+[Releases](https://github.com/orionlize/tether-ps5/releases) 里有 x86_64 和 aarch64（树莓派 4 / 5 用 aarch64）的 `tether-ps5-gateway` 包：
+
+```sh
+sudo apt install ./tether-ps5-gateway_*.deb           # Debian 12+、Ubuntu、Raspberry Pi OS
+sudo pacman -U tether-ps5-gateway-*.pkg.tar.*         # Arch Linux / Arch Linux ARM
+sudo dnf install ./tether-ps5-gateway-*.rpm           # Fedora
+sudo systemctl enable --now ps-gateway
+```
+
+- 包把 `ps-gateway` 装到 `/usr/bin`，服务文件和下面 systemd 方式的一样，不会自动启动。设置文件的样例在 `/usr/share/doc/tether-ps5-gateway/ps-gateway.conf`。
+- 别的发行版用 `tether-ps5-gateway-*-linux-<架构>.tar.gz`：里面是二进制、服务文件和设置样例，按下面 systemd 方式装（运行时要 OpenSSL 3 和 Opus）。
+
+### systemd（从源码）
 
 ```sh
 # 构建（依赖见 README 的“构建”一节）

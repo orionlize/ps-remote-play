@@ -17,7 +17,9 @@ use anyhow::Result;
 use chiaki::Log;
 use chiaki::bitstream::{RefTracker, Verdict};
 use chiaki::session::{AudioHeader, Codec, VideoProfile};
-use gwproto::api::{self, ClientMsg, ErrorCode, GatewayMsg, PathHint, Profile, ProfileRequest, Protection};
+use gwproto::api::{
+    self, ClientMsg, ErrorCode, GatewayMsg, PathHint, Profile, ProfileRequest, Protection,
+};
 use gwproto::link::{Impair, Link, LinkHandler, LinkState, OpenError};
 use gwproto::video::Frame;
 use gwproto::wire::{ByeReason, FRAME_KEY, PadState};
@@ -25,7 +27,7 @@ use gwproto::wire::{ByeReason, FRAME_KEY, PadState};
 use super::native::Opus;
 use super::{
     LiveStream, Pad, Path, Pipeline, Reach, Sample, Shared, StreamEvent, StreamInfo, StreamRequest,
-    Synthesis, Upstream, lock, profile,
+    SynthMode, Synthesis, Upstream, lock, profile,
 };
 
 /// Streaming through the gateway rather than from the console.
@@ -98,12 +100,18 @@ impl Gw {
         self.send(&ClientMsg::Keyframe);
     }
 
-    pub(super) fn rtt(&self) -> Option<Duration> {
-        self.with(|l| l.stats().rtt).flatten()
+    pub(super) fn link_health(&self) -> (Option<Duration>, bool) {
+        self.with(|l| {
+            let st = l.stats();
+            (st.rtt, st.overuse)
+        })
+        .unwrap_or((None, false))
     }
 
     pub(super) fn set_login_pin(&self, pin: &str) {
-        self.send(&ClientMsg::LoginPin { pin: pin.to_owned() });
+        self.send(&ClientMsg::LoginPin {
+            pin: pin.to_owned(),
+        });
         log::info!("sent the login passcode through the gateway");
     }
 
@@ -137,7 +145,11 @@ impl Gw {
         let link = lock(&self.link).take();
         if let Some(l) = link {
             let end = self.end.load(Ordering::Acquire);
-            l.close(if end { ByeReason::End } else { ByeReason::Detach });
+            l.close(if end {
+                ByeReason::End
+            } else {
+                ByeReason::Detach
+            });
         }
     }
 }
@@ -167,8 +179,11 @@ impl GwSink {
     /// A frame that won't be decoded: the console is told (through the
     /// gateway) to stop referencing it.
     fn drop_frame(&mut self, frame: u32) {
-        self.shared.lost.fetch_add(1, Ordering::Relaxed);
-        self.gw.send(&ClientMsg::Lost { first: frame, last: frame });
+        self.shared.frames_lost(1);
+        self.gw.send(&ClientMsg::Lost {
+            first: frame,
+            last: frame,
+        });
     }
 
     fn over(&mut self, e: StreamEvent) {
@@ -203,7 +218,10 @@ impl LinkHandler for GwSink {
             }
             Verdict::Drop { .. } => self.drop_frame(f.frame),
             Verdict::WaitKey => {
-                if self.last_key_ask.is_none_or(|at| at.elapsed() >= KEY_ASK_EVERY) {
+                if self
+                    .last_key_ask
+                    .is_none_or(|at| at.elapsed() >= KEY_ASK_EVERY)
+                {
                     self.last_key_ask = Some(Instant::now());
                     self.gw.send(&ClientMsg::Keyframe);
                 }
@@ -213,7 +231,7 @@ impl LinkHandler for GwSink {
 
     fn lost(&mut self, first: u32, last: u32) {
         let n = u64::from(last.wrapping_sub(first)) + 1;
-        self.shared.lost.fetch_add(n, Ordering::Relaxed);
+        self.shared.frames_lost(n);
     }
 
     fn audio(&mut self, opus: &[u8]) {
@@ -226,15 +244,21 @@ impl LinkHandler for GwSink {
             GatewayMsg::Profile(p) => {
                 let video = video_profile(p);
                 if video.codec.is_hevc() != self.codec.is_hevc() {
-                    log::error!("the gateway streams {:?}; the decoder is for {:?}", p.codec, self.codec);
-                    self.over(StreamEvent::Ended(Some("网关发来的视频编码和请求的不一样".into())));
+                    log::error!(
+                        "the gateway streams {:?}; the decoder is for {:?}",
+                        p.codec,
+                        self.codec
+                    );
+                    self.over(StreamEvent::Ended(Some(
+                        "网关发来的视频编码和请求的不一样".into(),
+                    )));
                     return;
                 }
                 if video.codec != self.codec {
                     self.codec = video.codec;
                     self.tracker = RefTracker::new(video.codec, self.log.clone());
                 }
-                lock(&s.info).profile = video;
+                s.update_profile(video);
                 log::info!("the gateway streams at {}", describe(p));
             }
             GatewayMsg::Connected => {
@@ -273,7 +297,8 @@ impl LinkHandler for GwSink {
                 });
             }
             GatewayMsg::Rebuilding { to } => {
-                lock(&s.info).profile = video_profile(to);
+                s.plane.note(super::stalls::Mark::Rebuild);
+                s.update_profile(video_profile(to));
                 s.push(StreamEvent::Rebuilding { to: describe(to) });
             }
             GatewayMsg::Ended { reason } => self.over(StreamEvent::Ended(reason)),
@@ -364,12 +389,20 @@ impl LiveStream {
         // What we'd get straight from the console that way; the gateway
         // says what it really asked for once it has measured the way.
         let guess = profile::pick(reach.path, q);
-        let synthesis = req.synthesis.on_screen(req.display_hz, guess.max_fps);
+        let weak_start = reach.path == Path::TsDerp || guess.bitrate_kbps < 8_000;
+        let synthesis = req
+            .synthesis
+            .initial(req.display_hz, guess.max_fps, weak_start);
         let info = StreamInfo {
             path: reach.path,
             profile: guess,
             mtu: None,
-            synthesis: if req.surface.is_some() { synthesis } else { Synthesis::Off },
+            synthesis: if req.surface.is_some() {
+                synthesis
+            } else {
+                Synthesis::Off
+            },
+            auto_synthesis: req.surface.is_some() && req.synthesis == SynthMode::Auto,
             gateway: true,
         };
         let pipeline = Pipeline::new(&req, info, None)?;
@@ -406,27 +439,30 @@ impl LiveStream {
                     Codec::H265Hdr => api::Codec::H265Hdr,
                 }),
             },
-            protection: Protection::Adaptive,
+            protection: req.protection,
             path: Some(path_hint(reach.path)),
             takeover: via.takeover,
             keep_minutes: Some(via.keep_minutes),
         };
-        let (link, resumed) = match Link::open(gateway, ask, DEADLINE, Impair::default(), Box::new(sink)) {
-            Ok(opened) => opened,
-            Err(OpenError::Refused {
-                code: ErrorCode::InUse,
-                in_use: Some(u),
-                ..
-            }) => {
-                return Err(InUse {
-                    device: u.device_name,
-                    seconds: u.seconds,
+        let (link, resumed) =
+            match Link::open(gateway, ask, DEADLINE, Impair::default(), Box::new(sink)) {
+                Ok(opened) => opened,
+                Err(OpenError::Refused {
+                    code: ErrorCode::InUse,
+                    in_use: Some(u),
+                    ..
+                }) => {
+                    return Err(InUse {
+                        device: u.device_name,
+                        seconds: u.seconds,
+                    }
+                    .into());
                 }
-                .into());
-            }
-            Err(OpenError::Refused { code, message, .. }) => anyhow::bail!(refused(code, &message)),
-            Err(OpenError::Io(e)) => anyhow::bail!("连不上网关 {}：{e}", via.gateway),
-        };
+                Err(OpenError::Refused { code, message, .. }) => {
+                    anyhow::bail!(refused(code, &message))
+                }
+                Err(OpenError::Io(e)) => anyhow::bail!("连不上网关 {}：{e}", via.gateway),
+            };
         *lock(&gw.link) = Some(link);
         *lock(&pipeline.shared.upstream) = Some(Upstream::Gateway(gw));
         log::info!(
@@ -492,7 +528,8 @@ mod tests {
                     ..Quality::default()
                 },
                 jitter_cap: Duration::from_millis(50),
-                synthesis: Synthesis::Off,
+                protection: Protection::Adaptive,
+                synthesis: SynthMode::Off,
                 display_hz: 60,
                 surface: None,
                 via: Some(Via {
@@ -530,15 +567,28 @@ mod tests {
         let info = stream.info();
         eprintln!("opened in {opened:?}\nevents {seen:?}\nstats {stats:?}\ninfo {info:?}");
         assert!(seen.contains(&StreamEvent::Connected), "{seen:?}");
-        assert!(!seen.iter().any(|e| matches!(e, StreamEvent::Ended(_))), "{seen:?}");
-        assert_eq!((info.profile.width, info.profile.height, info.profile.bitrate_kbps), (1280, 720, 4_000));
+        assert!(
+            !seen.iter().any(|e| matches!(e, StreamEvent::Ended(_))),
+            "{seen:?}"
+        );
+        assert_eq!(
+            (
+                info.profile.width,
+                info.profile.height,
+                info.profile.bitrate_kbps
+            ),
+            (1280, 720, 4_000)
+        );
         assert!(info.gateway);
         assert!(stats.mbps > 1.0, "{stats:?}");
         assert!(stats.rtt_ms.is_some(), "{stats:?}");
 
         // With PS_GATEWAY_PID: the gateway falls silent for a while (stopped),
         // then carries on.
-        if let Some(pid) = std::env::var("PS_GATEWAY_PID").ok().and_then(|p| p.parse::<i32>().ok()) {
+        if let Some(pid) = std::env::var("PS_GATEWAY_PID")
+            .ok()
+            .and_then(|p| p.parse::<i32>().ok())
+        {
             // SAFETY: signals to a process we were pointed at.
             unsafe { libc::kill(pid, libc::SIGSTOP) };
             std::thread::sleep(Duration::from_millis(1600));

@@ -59,7 +59,10 @@ impl AppView {
         // The console waits for the passcode to be typed (or for the one
         // typed to be checked); one remembered here goes by itself.
         let typing = c.failed.is_none()
-            && matches!(c.passcode, Some(Passcode::Asking { .. } | Passcode::Sent { .. }));
+            && matches!(
+                c.passcode,
+                Some(Passcode::Asking { .. } | Passcode::Sent { .. })
+            );
         let asking = c.failed.is_none() && matches!(c.passcode, Some(Passcode::Asking { .. }));
 
         let steps = c.steps.iter().enumerate().map(|(i, s)| {
@@ -72,8 +75,12 @@ impl AppView {
             } else if failed {
                 step_mark(IconName::Close, t::err(), t::err_bg()).into_any_element()
             } else if active && asking {
-                step_mark(gpui_kit_assets::IconName::LockKeyhole, t::warn_text(), t::warn_bg())
-                    .into_any_element()
+                step_mark(
+                    gpui_kit_assets::IconName::LockKeyhole,
+                    t::warn_text(),
+                    t::warn_bg(),
+                )
+                .into_any_element()
             } else if active {
                 Spinner::new()
                     .icon(IconName::LoaderCircle)
@@ -230,7 +237,9 @@ impl AppView {
                 .child(
                     ui::primary_button("retry", "重试")
                         .icon(IconName::RefreshCw)
-                        .on_click(cx.listener(|this, _, window, cx| this.retry_connect(window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.retry_connect(window, cx)),
+                        ),
                 )
                 .child(
                     ui::secondary_button("back", "返回主机")

@@ -192,8 +192,18 @@ impl Link {
                 code,
                 message,
                 in_use,
-            } => return Err(OpenError::Refused { code, message, in_use }),
-            other => return Err(OpenError::Io(io::Error::other(format!("unexpected {other:?}")))),
+            } => {
+                return Err(OpenError::Refused {
+                    code,
+                    message,
+                    in_use,
+                });
+            }
+            other => {
+                return Err(OpenError::Io(io::Error::other(format!(
+                    "unexpected {other:?}"
+                ))));
+            }
         };
         let token: [u8; TOKEN_LEN] = api::unhex(&token)
             .and_then(|t| t.try_into().ok())
@@ -431,13 +441,18 @@ impl Receiver {
                     self.handler.audio(f);
                 }
             }
-            Body::Msg { seq: wire::OOB_SEQ, payload } => {
+            Body::Msg {
+                seq: wire::OOB_SEQ,
+                payload,
+            } => {
                 // Sent a few times over: once is enough.
                 if self.last_oob.as_deref() != Some(payload) {
                     self.last_oob = Some(payload.to_vec());
                     match api::decode::<GatewayMsg>(payload) {
                         Some(msg) => self.handler.message(msg),
-                        None => log::warn!(target: "gwlink", "unknown message {}", String::from_utf8_lossy(payload)),
+                        None => {
+                            log::warn!(target: "gwlink", "unknown message {}", String::from_utf8_lossy(payload))
+                        }
                     }
                 }
             }
@@ -451,18 +466,22 @@ impl Receiver {
                             // it that and a margin.
                             let secs = f64::from(count) * (MAX_DATAGRAM * 8) as f64
                                 / (f64::from(kbps.max(1)) * 1000.0);
-                            let give_up = now + Duration::from_secs_f64(secs) + Duration::from_millis(500);
+                            let give_up =
+                                now + Duration::from_secs_f64(secs) + Duration::from_millis(500);
                             self.probe_expected = Some((id, count, give_up));
                         }
                         Some(msg) => self.handler.message(msg),
-                        None => log::warn!(target: "gwlink", "unknown message {}", String::from_utf8_lossy(&m)),
+                        None => {
+                            log::warn!(target: "gwlink", "unknown message {}", String::from_utf8_lossy(&m))
+                        }
                     }
                 }
             }
             Body::Ack { next } => lock(&self.shared.msgs).ack(next),
             Body::Ping => self.shared.send(&Body::Pong { echo_us: h.time_us }),
             Body::Pong { echo_us } => {
-                let rtt = Duration::from_micros(u64::from(self.shared.now_us().wrapping_sub(echo_us)));
+                let rtt =
+                    Duration::from_micros(u64::from(self.shared.now_us().wrapping_sub(echo_us)));
                 if rtt < Duration::from_secs(10) {
                     self.rtt = Some(rtt);
                     self.video.set_rtt(rtt);
@@ -553,11 +572,19 @@ fn run(shared: Arc<Shared>, cfg: LinkConfig, handler: Box<dyn LinkHandler>) {
                 } else if rng.unit() >= f64::from(cfg.impair.loss) {
                     let extra = cfg.impair.jitter.mul_f64(rng.unit());
                     order += 1;
-                    delayed.push(Reverse((now + cfg.impair.delay + extra, order, buf[..n].to_vec())));
+                    delayed.push(Reverse((
+                        now + cfg.impair.delay + extra,
+                        order,
+                        buf[..n].to_vec(),
+                    )));
                 }
             }
             Ok(_) => {}
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
             Err(e) => {
                 log::debug!(target: "gwlink", "recv: {e}");
                 std::thread::sleep(Duration::from_millis(5));
@@ -646,10 +673,16 @@ fn run(shared: Arc<Shared>, cfg: LinkConfig, handler: Box<dyn LinkHandler>) {
         }
 
         // Reliable messages.
-        let resend = rx.rtt.map_or(Duration::from_millis(100), |r| r.mul_f32(1.5)).max(Duration::from_millis(30));
+        let resend = rx
+            .rtt
+            .map_or(Duration::from_millis(100), |r| r.mul_f32(1.5))
+            .max(Duration::from_millis(30));
         let due = lock(&shared.msgs).due(now, resend);
         for (seq, payload) in due {
-            shared.send(&Body::Msg { seq, payload: &payload });
+            shared.send(&Body::Msg {
+                seq,
+                payload: &payload,
+            });
         }
 
         let mut stats = lock(&shared.stats);

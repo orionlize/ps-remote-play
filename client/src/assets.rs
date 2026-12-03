@@ -10,8 +10,19 @@ use gpui::{AssetSource, SharedString};
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
-        Gamepad2, Server, Activity, Power, Clock, Download, Smartphone, ArrowLeftRight, Monitor,
-        WifiOff, TimerOff, Lightbulb, Trash
+        Gamepad2,
+        Server,
+        Activity,
+        Power,
+        Clock,
+        Download,
+        Smartphone,
+        ArrowLeftRight,
+        Monitor,
+        WifiOff,
+        TimerOff,
+        Lightbulb,
+        Trash
     ]
 );
 

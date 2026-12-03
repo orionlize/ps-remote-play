@@ -378,11 +378,17 @@ impl Client {
     /// The last second, which starts over.
     fn take_second(&mut self, now: Instant) -> Live {
         let since = self.second.since.unwrap_or(now);
-        let secs = now.saturating_duration_since(since).as_secs_f32().max(0.001);
-        let s = std::mem::replace(&mut self.second, Stats {
-            since: Some(now),
-            ..Stats::default()
-        });
+        let secs = now
+            .saturating_duration_since(since)
+            .as_secs_f32()
+            .max(0.001);
+        let s = std::mem::replace(
+            &mut self.second,
+            Stats {
+                since: Some(now),
+                ..Stats::default()
+            },
+        );
         Live {
             fps_in: s.frames_in as f32 / secs,
             fps_out: s.frames_out as f32 / secs,
@@ -648,17 +654,21 @@ impl Session {
 
     fn attach(&mut self, a: Attach, now: Instant) {
         let event = match &self.client {
-            Some(old) if old.id != a.id && old.device_id != a.device_id => {
-                Some(format!("{} 接管了会话，{} 下线", a.device_name, old.device_name))
-            }
-            old => self.kept_since.filter(|_| self.source.is_some()).map(|since| {
-                let from = old.as_ref().and_then(|c| c.quiet_from).unwrap_or(since);
-                format!(
-                    "{} 接上了保留的会话，断开了 {}",
-                    a.device_name,
-                    events::seconds(now.saturating_duration_since(from))
-                )
-            }),
+            Some(old) if old.id != a.id && old.device_id != a.device_id => Some(format!(
+                "{} 接管了会话，{} 下线",
+                a.device_name, old.device_name
+            )),
+            old => self
+                .kept_since
+                .filter(|_| self.source.is_some())
+                .map(|since| {
+                    let from = old.as_ref().and_then(|c| c.quiet_from).unwrap_or(since);
+                    format!(
+                        "{} 接上了保留的会话，断开了 {}",
+                        a.device_name,
+                        events::seconds(now.saturating_duration_since(from))
+                    )
+                }),
         };
         if let Some(text) = event {
             events::info(Some(&self.mac), text);
@@ -676,10 +686,13 @@ impl Session {
                     by: a.device_name.clone(),
                 });
                 for _ in 0..3 {
-                    old.send(&self.media, &Body::Msg {
-                        seq: wire::OOB_SEQ,
-                        payload: &taken,
-                    });
+                    old.send(
+                        &self.media,
+                        &Body::Msg {
+                            seq: wire::OOB_SEQ,
+                            payload: &taken,
+                        },
+                    );
                     old.send(&self.media, &Body::Bye(ByeReason::TakenOver));
                 }
                 self.media.unroute(old.id);
@@ -697,7 +710,9 @@ impl Session {
 
     fn datagram(&mut self, from: SocketAddr, bytes: &[u8], at: Instant) {
         let Ok(p) = wire::parse(bytes) else { return };
-        let Some(c) = self.client.as_mut() else { return };
+        let Some(c) = self.client.as_mut() else {
+            return;
+        };
         if p.header.session != c.id {
             return;
         }
@@ -748,7 +763,9 @@ impl Session {
                 c.estimate_kbps = (f.estimate_kbps > 0).then_some(f.estimate_kbps);
                 c.receive_kbps = f.receive_kbps;
                 c.overuse = f.delay_state == 1;
-                let gap = c.rtt.map_or(Duration::from_millis(20), |r| r.max(MIN_REPAIR_GAP));
+                let gap = c
+                    .rtt
+                    .map_or(Duration::from_millis(20), |r| r.max(MIN_REPAIR_GAP));
                 for nack in &f.nacks {
                     if c.pacer.urgent_backlog() >= REPAIR_QUEUE {
                         c.count(|s| s.repairs_skipped += 1);
@@ -772,14 +789,21 @@ impl Session {
                 for m in ready {
                     match api::decode::<ClientMsg>(&m) {
                         Some(msg) => self.client_msg(msg, at),
-                        None => log::warn!("{}: unknown message {}", self.mac, String::from_utf8_lossy(&m)),
+                        None => log::warn!(
+                            "{}: unknown message {}",
+                            self.mac,
+                            String::from_utf8_lossy(&m)
+                        ),
                     }
                 }
             }
             Body::Ack { next } => c.msgs.ack(next),
-            Body::Ping => c.send(&self.media, &Body::Pong {
-                echo_us: p.header.time_us,
-            }),
+            Body::Ping => c.send(
+                &self.media,
+                &Body::Pong {
+                    echo_us: p.header.time_us,
+                },
+            ),
             Body::Pong { echo_us } => {
                 let now_us = c.epoch.elapsed().as_micros() as u32;
                 let rtt = Duration::from_micros(u64::from(now_us.wrapping_sub(echo_us)));
@@ -858,10 +882,16 @@ impl Session {
         c.silent = false;
         log::info!("{}: client back", self.mac);
         if self.kept_since.is_some() {
-            let gone = c.quiet_from.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+            let gone = c
+                .quiet_from
+                .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
             events::info(
                 Some(&self.mac),
-                format!("{} 接上了保留的会话，断开了 {}", c.device_name, events::seconds(gone)),
+                format!(
+                    "{} 接上了保留的会话，断开了 {}",
+                    c.device_name,
+                    events::seconds(gone)
+                ),
             );
         }
         self.kept_since = None;
@@ -885,7 +915,9 @@ impl Session {
     fn client_msg(&mut self, msg: ClientMsg, now: Instant) {
         match msg {
             ClientMsg::Lost { first, last } => {
-                let (Some(c), Some(source)) = (&self.client, &self.source) else { return };
+                let (Some(c), Some(source)) = (&self.client, &self.source) else {
+                    return;
+                };
                 // The console's indices, for what's still in the history;
                 // frames gone from it were dropped here and reported then.
                 let mut ranges: Vec<(u16, u16)> = Vec::new();
@@ -903,7 +935,10 @@ impl Session {
                     }
                     n = n.wrapping_add(1);
                 }
-                log::debug!("{}: client lost frames {first}..={last} (console {ranges:?})", self.mac);
+                log::debug!(
+                    "{}: client lost frames {first}..={last} (console {ranges:?})",
+                    self.mac
+                );
                 for (a, b) in ranges {
                     source.report_lost(a, b);
                 }
@@ -911,7 +946,11 @@ impl Session {
             ClientMsg::Keyframe => self.request_keyframe(now, false),
             ClientMsg::ProbeResult { id, kbps, loss } => {
                 if self.probing.as_ref().is_some_and(|p| p.id == id) {
-                    log::info!("{}: probe {id}: {kbps} kbit/s, {:.0}% lost", self.mac, loss * 100.0);
+                    log::info!(
+                        "{}: probe {id}: {kbps} kbit/s, {:.0}% lost",
+                        self.mac,
+                        loss * 100.0
+                    );
                     let measured = if loss > 0.3 { None } else { Some(kbps) };
                     self.finish_probe(measured);
                 }
@@ -938,7 +977,8 @@ impl Session {
     fn start_probe(&mut self, now: Instant) {
         self.probe_id = self.probe_id.wrapping_add(1);
         let id = self.probe_id;
-        let gap = Duration::from_secs_f64((MAX_DATAGRAM * 8) as f64 / (f64::from(PROBE_KBPS) * 1000.0));
+        let gap =
+            Duration::from_secs_f64((MAX_DATAGRAM * 8) as f64 / (f64::from(PROBE_KBPS) * 1000.0));
         if let Some(c) = self.client.as_mut() {
             c.msg(&GatewayMsg::Probe {
                 id,
@@ -978,12 +1018,16 @@ impl Session {
         let sink = Box::new(move |e| {
             let _ = tx.send(Inbox::Source(generation, e));
         });
-        log::info!("{}: starting the console session at {}", self.mac, profile::describe(&p));
+        log::info!(
+            "{}: starting the console session at {}",
+            self.mac,
+            profile::describe(&p)
+        );
         let started: anyhow::Result<Box<dyn Source>> = match &self.console {
-            Console::Real { addr, registration, .. } => {
-                ChiakiSource::start(addr, registration, &p, self.settings.log.clone(), sink)
-                    .map(|s| Box::new(s) as Box<dyn Source>)
-            }
+            Console::Real {
+                addr, registration, ..
+            } => ChiakiSource::start(addr, registration, &p, self.settings.log.clone(), sink)
+                .map(|s| Box::new(s) as Box<dyn Source>),
             Console::Fake => Ok(Box::new(FakeSource::start(&p, sink))),
         };
         match started {
@@ -999,7 +1043,9 @@ impl Session {
                             "{} 开始串流，{}{}",
                             c.device_name,
                             events::profile(&p),
-                            c.path.map(|p| format!("，{}", events::path(p))).unwrap_or_default()
+                            c.path
+                                .map(|p| format!("，{}", events::path(p)))
+                                .unwrap_or_default()
                         )
                     };
                     events::info(Some(&self.mac), text);
@@ -1049,7 +1095,8 @@ impl Session {
                     }
                     return;
                 }
-                let flags = if key { FRAME_KEY } else { 0 } | if recovered { FRAME_RECOVERED } else { 0 };
+                let flags =
+                    if key { FRAME_KEY } else { 0 } | if recovered { FRAME_RECOVERED } else { 0 };
                 let shards = c.video.frame(&data, ps5_index, flags, now);
                 let n = shards.len();
                 for (i, s) in shards.into_iter().enumerate() {
@@ -1081,7 +1128,10 @@ impl Session {
                 }
             }
             SourceEvent::PinNeeded { incorrect } => {
-                if let Console::Real { login_pin: Some(pin), .. } = &self.console
+                if let Console::Real {
+                    login_pin: Some(pin),
+                    ..
+                } = &self.console
                     && !incorrect
                     && !self.saved_pin_tried
                     && let Some(s) = &self.source
@@ -1096,7 +1146,11 @@ impl Session {
                 }
             }
             SourceEvent::Quit(reason) => {
-                log::info!("{}: console session over: {}", self.mac, reason.as_deref().unwrap_or("normally"));
+                log::info!(
+                    "{}: console session over: {}",
+                    self.mac,
+                    reason.as_deref().unwrap_or("normally")
+                );
                 match &reason {
                     Some(r) => events::error(Some(&self.mac), format!("PS5 那边的会话断了：{r}")),
                     None => events::info(Some(&self.mac), "PS5 那边的会话结束了".into()),
@@ -1111,7 +1165,9 @@ impl Session {
     /// while gets a step down suggested.
     fn adapt(&mut self, now: Instant) {
         let Some(p) = self.profile else { return };
-        let Some(c) = self.client.as_mut() else { return };
+        let Some(c) = self.client.as_mut() else {
+            return;
+        };
         let base = base_parity(c.protection);
         let parity = if c.path == Some(PathHint::Derp) {
             // Over TCP, nothing is lost on the way: parity only costs.
@@ -1133,7 +1189,9 @@ impl Session {
         let dropping = c
             .last_drop
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
-        let short = (c.overuse && c.estimate_kbps.is_some_and(|e| f64::from(e) < 0.85 * f64::from(p.kbps)))
+        let short = (c.overuse
+            && c.estimate_kbps
+                .is_some_and(|e| f64::from(e) < 0.85 * f64::from(p.kbps)))
             || c.loss.loss > 0.1
             || dropping;
         if !short {
@@ -1142,7 +1200,8 @@ impl Session {
         }
         let since = *c.short_since.get_or_insert(now);
         let due = now.saturating_duration_since(since) >= SHORT_FOR
-            && c.suggested.is_none_or(|at| now.saturating_duration_since(at) >= SUGGEST_EVERY);
+            && c.suggested
+                .is_none_or(|at| now.saturating_duration_since(at) >= SUGGEST_EVERY);
         if due && let Some(to) = profile::lower(&p) {
             log::info!(
                 "{}: the way carries about {} kbit/s; suggesting {}",
@@ -1178,11 +1237,14 @@ impl Session {
                 self.finish_probe(None);
             } else if let Some(c) = self.client.as_mut() {
                 while p.sent < p.count && p.next <= now {
-                    c.send(&self.media, &Body::Probe {
-                        id: p.id,
-                        index: p.sent,
-                        count: p.count,
-                    });
+                    c.send(
+                        &self.media,
+                        &Body::Probe {
+                            id: p.id,
+                            index: p.sent,
+                            count: p.count,
+                        },
+                    );
                     p.sent += 1;
                     p.next += p.gap;
                 }
@@ -1218,13 +1280,21 @@ impl Session {
                     c.send(&self.media, &Body::Ping);
                     c.next_ping = now + PING_EVERY;
                 }
-            } else if now.saturating_duration_since(c.attached_at) >= HELLO_TIMEOUT && self.source.is_none() {
+            } else if now.saturating_duration_since(c.attached_at) >= HELLO_TIMEOUT
+                && self.source.is_none()
+            {
                 log::info!("{}: the client never said hello", self.mac);
                 self.done = true;
             }
             let resend = c.resend_after();
             for (seq, payload) in c.msgs.due(now, resend) {
-                c.send(&self.media, &Body::Msg { seq, payload: &payload });
+                c.send(
+                    &self.media,
+                    &Body::Msg {
+                        seq,
+                        payload: &payload,
+                    },
+                );
             }
             lost_frames = pace(c, &self.media, now);
             let since = *c.stats.since.get_or_insert(now);
@@ -1240,11 +1310,17 @@ impl Session {
                     st.frames_in as f64 / secs,
                     st.frames_out as f64 / secs,
                     st.bytes as f64 * 8.0 / secs / 1e6,
-                    if st.frames_out > 0 { st.send_total.as_secs_f64() * 1e3 / st.frames_out as f64 } else { 0.0 },
+                    if st.frames_out > 0 {
+                        st.send_total.as_secs_f64() * 1e3 / st.frames_out as f64
+                    } else {
+                        0.0
+                    },
                     st.send_max.as_secs_f64() * 1e3,
                     c.loss.loss * 100.0,
-                    c.rtt.map_or("-".into(), |r| format!("{:.1} ms", r.as_secs_f64() * 1e3)),
-                    c.estimate_kbps.map_or("-".into(), |e| format!("{:.1} Mbit/s", f64::from(e) / 1e3)),
+                    c.rtt
+                        .map_or("-".into(), |r| format!("{:.1} ms", r.as_secs_f64() * 1e3)),
+                    c.estimate_kbps
+                        .map_or("-".into(), |e| format!("{:.1} Mbit/s", f64::from(e) / 1e3)),
                     c.video.parity() * 100.0,
                     c.pacer.rate_bps / 1e6,
                     tx.repair_shards - st.repairs_before,
@@ -1252,7 +1328,8 @@ impl Session {
                     st.dropped,
                 );
                 if st.frames_out > 0 {
-                    c.send_avg_ms = (st.send_total.as_secs_f64() * 1e3 / st.frames_out as f64) as f32;
+                    c.send_avg_ms =
+                        (st.send_total.as_secs_f64() * 1e3 / st.frames_out as f64) as f32;
                     c.send_max_ms = (st.send_max.as_secs_f64() * 1e3) as f32;
                 }
                 c.stats = Stats {
@@ -1279,7 +1356,10 @@ impl Session {
         });
         if !heard_lately && !self.neutral {
             if let Some(s) = &self.source {
-                log::info!("{}: nothing from the client for {INPUT_TIMEOUT:?}; letting go of the controller", self.mac);
+                log::info!(
+                    "{}: nothing from the client for {INPUT_TIMEOUT:?}; letting go of the controller",
+                    self.mac
+                );
                 s.set_input(PadState::IDLE);
             }
             if let Some(c) = self.client.as_mut() {
@@ -1292,10 +1372,17 @@ impl Session {
         if let Some(since) = self.kept_since
             && now.saturating_duration_since(since) >= self.settings.keep
         {
-            log::info!("{}: kept for {:?} with nobody back; ending it", self.mac, self.settings.keep);
+            log::info!(
+                "{}: kept for {:?} with nobody back; ending it",
+                self.mac,
+                self.settings.keep
+            );
             events::info(
                 Some(&self.mac),
-                format!("保留了 {}，没人回来，会话结束", events::minutes(self.settings.keep)),
+                format!(
+                    "保留了 {}，没人回来，会话结束",
+                    events::minutes(self.settings.keep)
+                ),
             );
             self.end(None);
         }
@@ -1323,7 +1410,10 @@ impl Session {
             estimate_kbps: l.estimate_kbps.filter(|_| attached),
             loss: l.loss,
             rtt_ms: l.rtt_ms.filter(|_| attached),
-            dropped: l.dropped.saturating_sub(dropped_before).min(u64::from(u32::MAX)) as u32,
+            dropped: l
+                .dropped
+                .saturating_sub(dropped_before)
+                .min(u64::from(u32::MAX)) as u32,
         };
         let mut h = lock(&self.history);
         if h.len() >= HISTORY {
@@ -1338,10 +1428,13 @@ impl Session {
                 reason: reason.clone(),
             });
             for _ in 0..3 {
-                c.send(&self.media, &Body::Msg {
-                    seq: wire::OOB_SEQ,
-                    payload: &ended,
-                });
+                c.send(
+                    &self.media,
+                    &Body::Msg {
+                        seq: wire::OOB_SEQ,
+                        payload: &ended,
+                    },
+                );
                 c.send(&self.media, &Body::Bye(ByeReason::Ended));
             }
             self.media.unroute(c.id);
@@ -1406,7 +1499,10 @@ fn pace(c: &mut Client, media: &Media, now: Instant) -> Vec<(u16, u16)> {
         }
     }
     if !dropped.is_empty() {
-        log::debug!("dropped {} frame(s) that waited too long to go out", dropped.len());
+        log::debug!(
+            "dropped {} frame(s) that waited too long to go out",
+            dropped.len()
+        );
     }
     while c
         .pacer

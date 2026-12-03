@@ -62,7 +62,8 @@ fn hostname() -> Option<String> {
 
 impl Settings {
     pub fn load(path: &Path) -> Result<Settings> {
-        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         Settings::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 

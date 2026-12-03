@@ -28,7 +28,11 @@ fn preset(lines: u32, fps: u32, codec: Codec) -> Option<Profile> {
 /// The profile for a request. `measured_kbps` is the probe's result, if it
 /// ran and got through; without it, the client's path decides.
 pub fn choose(req: &ProfileRequest, measured_kbps: Option<u32>, path: Option<PathHint>) -> Profile {
-    let fps = if req.fps.is_some_and(|f| f <= 30) { 30 } else { 60 };
+    let fps = if req.fps.is_some_and(|f| f <= 30) {
+        30
+    } else {
+        60
+    };
     let codec = req.codec.unwrap_or(Codec::H265);
     // What the way carries, kbit/s; None for "plenty" (at home).
     let usable = match (measured_kbps, path) {
@@ -79,7 +83,10 @@ pub fn lower(p: &Profile) -> Option<Profile> {
 }
 
 pub fn describe(p: &Profile) -> String {
-    format!("{}x{}@{} {:?} {} kbit/s", p.width, p.height, p.fps, p.codec, p.kbps)
+    format!(
+        "{}x{}@{} {:?} {} kbit/s",
+        p.width, p.height, p.fps, p.codec, p.kbps
+    )
 }
 
 #[cfg(test)]
@@ -119,7 +126,10 @@ mod tests {
             codec: Some(Codec::H264),
         };
         let p = choose(&req, Some(2_000), Some(PathHint::Derp));
-        assert_eq!((p.width, p.height, p.fps, p.kbps, p.codec), (1280, 720, 30, 8_000, Codec::H264));
+        assert_eq!(
+            (p.width, p.height, p.fps, p.kbps, p.codec),
+            (1280, 720, 30, 8_000, Codec::H264)
+        );
     }
 
     #[test]
@@ -132,10 +142,20 @@ mod tests {
         }
         assert_eq!(
             seen,
-            vec![(1080, 15_000), (1080, 10_000), (720, 6_000), (720, 4_000), (540, 2_500), (360, 1_200)]
+            vec![
+                (1080, 15_000),
+                (1080, 10_000),
+                (720, 6_000),
+                (720, 4_000),
+                (540, 2_500),
+                (360, 1_200)
+            ]
         );
         // From an odd profile, the next step below it.
-        let odd = Profile { kbps: 8_000, ..choose(&ProfileRequest::default(), None, Some(PathHint::Lan)) };
+        let odd = Profile {
+            kbps: 8_000,
+            ..choose(&ProfileRequest::default(), None, Some(PathHint::Lan))
+        };
         assert_eq!(lower(&odd).map(|p| (p.height, p.kbps)), Some((720, 6_000)));
     }
 }

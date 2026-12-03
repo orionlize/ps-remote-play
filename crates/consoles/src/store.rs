@@ -58,10 +58,14 @@ pub struct Record {
 pub fn from_wire(p: &Pairing) -> Result<Record> {
     let mac = normalize_mac(&p.mac)?;
     let server_mac = unhex(&mac).ok_or_else(|| anyhow!("not a MAC address: {:?}", p.mac))?;
-    let regist_key = unhex(p.regist_key.trim()).ok_or_else(|| anyhow!("regist_key: 32 hex digits"))?;
+    let regist_key =
+        unhex(p.regist_key.trim()).ok_or_else(|| anyhow!("regist_key: 32 hex digits"))?;
     let rp_key = unhex(p.rp_key.trim()).ok_or_else(|| anyhow!("rp_key: 32 hex digits"))?;
     let addr = match p.addr.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        Some(a) if a.bytes().all(|b| b.is_ascii_alphanumeric() || b".:-_[]%".contains(&b)) => {
+        Some(a)
+            if a.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:-_[]%".contains(&b)) =>
+        {
             Some(a.to_owned())
         }
         Some(_) => bail!("addr: an IP address or host name"),
@@ -206,7 +210,12 @@ fn set_login_pin_in(dir: &Path, mac: &str, pin: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn save_in(dir: &Path, host: &RegisteredHost, addr: &str, login_pin: Option<&str>) -> Result<PathBuf> {
+fn save_in(
+    dir: &Path,
+    host: &RegisteredHost,
+    addr: &str,
+    login_pin: Option<&str>,
+) -> Result<PathBuf> {
     let dir = dir.to_owned();
     DirBuilder::new()
         .recursive(true)
@@ -460,7 +469,10 @@ mod tests {
         assert!(store.list().unwrap().is_empty());
         store.save(&sample(), "10.0.0.2").unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
-        assert_eq!(store.load("70662a1b2c3d").unwrap().addr.as_deref(), Some("10.0.0.2"));
+        assert_eq!(
+            store.load("70662a1b2c3d").unwrap().addr.as_deref(),
+            Some("10.0.0.2")
+        );
         assert!(store.forget("70662a1b2c3d").unwrap());
         fs::remove_dir_all(&tmp).unwrap();
     }
@@ -483,7 +495,10 @@ mod tests {
         );
         assert!(store.set_login_pin("70662a1b2c3d", Some("123")).is_err());
         assert!(store.set_login_pin("70662a1b2c3d", Some("12a4")).is_err());
-        assert!(store.set_login_pin("cafe00000001", Some("1234")).is_err(), "not paired");
+        assert!(
+            store.set_login_pin("cafe00000001", Some("1234")).is_err(),
+            "not paired"
+        );
         store.set_login_pin("70662a1b2c3d", None).unwrap();
         assert_eq!(store.load("70662a1b2c3d").unwrap().login_pin, None);
         store.set_login_pin("70662a1b2c3d", Some("1234")).unwrap();
@@ -537,7 +552,10 @@ mod tests {
         assert!(bad(|p| p.addr = Some("10.0.0.2\nrp_key = 00".into())));
         let mut p = good.clone();
         p.name = "客厅\nrp_key = 00".into();
-        assert_eq!(from_wire(&p).unwrap().host.server_nickname, "客厅 rp_key = 00");
+        assert_eq!(
+            from_wire(&p).unwrap().host.server_nickname,
+            "客厅 rp_key = 00"
+        );
         p.addr = Some(" ".into());
         assert_eq!(from_wire(&p).unwrap().addr, None);
     }

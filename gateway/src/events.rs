@@ -86,7 +86,12 @@ pub fn error(mac: Option<&str>, text: String) {
 
 /// Oldest first.
 pub fn recent() -> Vec<Event> {
-    EVENTS.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect()
+    EVENTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect()
 }
 
 /// Passes everything to env_logger, and takes the gateway's own warnings
@@ -121,7 +126,10 @@ impl log::Log for Logger {
 }
 
 pub fn init_logging() {
-    let inner = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,chiaki=warn")).build();
+    let inner = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,chiaki=warn"),
+    )
+    .build();
     let max = inner.filter();
     if log::set_boxed_logger(Box::new(Logger { inner })).is_ok() {
         log::set_max_level(max);
@@ -163,13 +171,21 @@ pub fn path(p: PathHint) -> &'static str {
 /// "38 秒", "2 分 5 秒".
 pub fn seconds(d: Duration) -> String {
     let s = d.as_secs();
-    if s < 60 { format!("{s} 秒") } else { format!("{} 分 {} 秒", s / 60, s % 60) }
+    if s < 60 {
+        format!("{s} 秒")
+    } else {
+        format!("{} 分 {} 秒", s / 60, s % 60)
+    }
 }
 
 /// "10 分钟".
 pub fn minutes(d: Duration) -> String {
     let s = d.as_secs();
-    if s.is_multiple_of(60) { format!("{} 分钟", s / 60) } else { seconds(d) }
+    if s.is_multiple_of(60) {
+        format!("{} 分钟", s / 60)
+    } else {
+        seconds(d)
+    }
 }
 
 #[cfg(test)]

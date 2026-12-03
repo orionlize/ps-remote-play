@@ -37,7 +37,11 @@ fn compile(include: &Path, src: &Path, dst: &Path, target_env: &str, defines: &[
     let mut include_arg = std::ffi::OsString::from("-I");
     include_arg.push(include);
     let glslc = Command::new("glslc")
-        .args([format!("--target-env={target_env}"), "-O".into(), "-Werror".into()])
+        .args([
+            format!("--target-env={target_env}"),
+            "-O".into(),
+            "-Werror".into(),
+        ])
         .args(defines)
         .arg(&include_arg)
         .arg(src)

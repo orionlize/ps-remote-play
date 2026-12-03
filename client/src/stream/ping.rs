@@ -75,7 +75,8 @@ impl Pinger {
     /// Sends the next echo request.
     pub fn send(&mut self) -> io::Result<()> {
         let now = Instant::now();
-        self.waiting.retain(|&(_, at)| now.duration_since(at) < FORGET);
+        self.waiting
+            .retain(|&(_, at)| now.duration_since(at) < FORGET);
         self.seq = self.seq.wrapping_add(1);
         // Type 8 (echo request), code 0; the kernel fills in the checksum
         // and the identifier, and hands us only replies to this socket.
@@ -99,18 +100,33 @@ impl Pinger {
             revents: 0,
         };
         // SAFETY: one valid pollfd.
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis().min(i32::MAX as u128) as i32) };
+        let ready = unsafe {
+            libc::poll(
+                &mut pfd,
+                1,
+                timeout.as_millis().min(i32::MAX as u128) as i32,
+            )
+        };
         if ready < 0 {
             let e = io::Error::last_os_error();
-            return if e.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(e) };
+            return if e.kind() == io::ErrorKind::Interrupted {
+                Ok(None)
+            } else {
+                Err(e)
+            };
         }
         loop {
             let mut buf = [0u8; 128];
             // SAFETY: buf is writable for its length.
-            let n = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            let n =
+                unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 {
                 let e = io::Error::last_os_error();
-                return if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+                return if e.kind() == io::ErrorKind::WouldBlock {
+                    Ok(None)
+                } else {
+                    Err(e)
+                };
             }
             // Type 0: echo reply. Ping sockets get the ICMP header, no IP.
             if n >= 8 && buf[0] == 0 {
@@ -137,7 +153,10 @@ mod tests {
             Err(e) => panic!("{e}"),
         };
         p.send().unwrap();
-        let rtt = p.receive(Duration::from_secs(1)).unwrap().expect("no reply");
+        let rtt = p
+            .receive(Duration::from_secs(1))
+            .unwrap()
+            .expect("no reply");
         assert!(rtt < Duration::from_millis(100), "{rtt:?}");
     }
 }

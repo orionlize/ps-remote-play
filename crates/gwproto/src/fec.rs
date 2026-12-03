@@ -255,7 +255,16 @@ mod tests {
     #[test]
     fn any_k_shards_rebuild_the_data() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        for &(k, m) in &[(1, 1), (1, 3), (2, 1), (5, 3), (16, 4), (48, 16), (64, 64), (200, 55)] {
+        for &(k, m) in &[
+            (1, 1),
+            (1, 3),
+            (2, 1),
+            (5, 3),
+            (16, 4),
+            (48, 16),
+            (64, 64),
+            (200, 55),
+        ] {
             for _ in 0..20 {
                 let all = block(&mut rng, k, m, 34);
                 // Drop up to m shards, anywhere.
@@ -267,7 +276,11 @@ mod tests {
                 }
                 reconstruct(k, &mut shards).unwrap();
                 for j in 0..k {
-                    assert_eq!(shards[j].as_ref().unwrap(), &all[j], "k {k} m {m} shard {j}");
+                    assert_eq!(
+                        shards[j].as_ref().unwrap(),
+                        &all[j],
+                        "k {k} m {m} shard {j}"
+                    );
                 }
             }
         }
@@ -301,10 +314,16 @@ mod tests {
     fn bad_input_is_refused() {
         let mut out = [0u8; 4];
         assert_eq!(encode_parity(&[], 0, &mut out), Err(FecError::Malformed));
-        assert_eq!(encode_parity(&[&[1, 2, 3]], 0, &mut out), Err(FecError::Malformed));
+        assert_eq!(
+            encode_parity(&[&[1, 2, 3]], 0, &mut out),
+            Err(FecError::Malformed)
+        );
         let mut shards = vec![Some(vec![1, 2]), Some(vec![1])];
         assert_eq!(reconstruct(1, &mut shards), Err(FecError::Malformed));
         let mut none: Vec<Option<Vec<u8>>> = vec![None, None];
-        assert_eq!(reconstruct(1, &mut none), Err(FecError::TooFew { have: 0, need: 1 }));
+        assert_eq!(
+            reconstruct(1, &mut none),
+            Err(FecError::TooFew { have: 0, need: 1 })
+        );
     }
 }

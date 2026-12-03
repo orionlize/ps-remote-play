@@ -91,7 +91,8 @@ struct DiscoverArgs {
 }
 
 fn main() -> Result<()> {
-    let logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
+    let logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).build();
     log::set_max_level(logger.filter());
     log::set_boxed_logger(Box::new(m0::capture::Logger(logger))).expect("the only logger");
     match Cli::parse().command {

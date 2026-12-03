@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use chiaki::Log;
 use chiaki::controller::{Button, ControllerState};
 use chiaki::regist::RegisteredHost;
-use chiaki::session::{self, AudioHeader, Event, Handler, Session, SessionConfig, VideoProfile, VideoSample};
+use chiaki::session::{
+    self, AudioHeader, Event, Handler, Session, SessionConfig, VideoProfile, VideoSample,
+};
 use gwproto::annexb;
 use gwproto::api::{Codec, Profile};
 use gwproto::wire::PadState;
@@ -32,7 +34,9 @@ pub enum SourceEvent {
     AudioHeader(AudioHeader),
     Audio(Vec<u8>),
     Rumble(u8, u8),
-    PinNeeded { incorrect: bool },
+    PinNeeded {
+        incorrect: bool,
+    },
     /// The session is over; why, if it wasn't asked to end.
     Quit(Option<String>),
 }
@@ -95,12 +99,12 @@ impl Handler for ChiakiSink {
                 incorrect: pin_incorrect,
             },
             Event::Rumble { left, right } => SourceEvent::Rumble(left, right),
-            Event::Quit { reason, message } => SourceEvent::Quit(reason.is_error().then(|| {
-                match message {
+            Event::Quit { reason, message } => {
+                SourceEvent::Quit(reason.is_error().then(|| match message {
                     Some(m) if !m.is_empty() => format!("{reason} ({m})"),
                     _ => reason.to_string(),
-                }
-            })),
+                }))
+            }
             Event::NicknameReceived(_) | Event::VideoFecFailure { .. } | Event::Other(_) => return,
         };
         (self.sink)(e);
@@ -204,12 +208,12 @@ struct FakeState {
 /// A PS5's HEVC parameter sets (1920x1080; from chiaki-ng's tests), so that
 /// clients parse the fake stream's slice headers as they would a console's.
 pub const FAKE_HEADER: &[u8] = &[
-    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0,
-    0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x0a, 0xc0, 0x90, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01,
-    0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xa0,
-    0x03, 0xc0, 0x80, 0x11, 0x07, 0xcb, 0xc2, 0xb9, 0x24, 0x29, 0x52, 0x70, 0x16, 0xa0, 0x20, 0x20, 0x20,
-    0x80, 0x00, 0x07, 0xd2, 0x00, 0x01, 0xd4, 0xc0, 0x20, 0xe5, 0xa1, 0xe3, 0xd0, 0x00, 0x00, 0x00, 0x01,
-    0x44, 0x01, 0xc0, 0xf3, 0xc0, 0x4c, 0x90,
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+    0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0x0a, 0xc0, 0x90, 0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x96, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07, 0xcb, 0xc2, 0xb9, 0x24, 0x29, 0x52, 0x70, 0x16,
+    0xa0, 0x20, 0x20, 0x20, 0x80, 0x00, 0x07, 0xd2, 0x00, 0x01, 0xd4, 0xc0, 0x20, 0xe5, 0xa1, 0xe3,
+    0xd0, 0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc0, 0xf3, 0xc0, 0x4c, 0x90,
 ];
 
 /// The start of a PS5 IDR slice, and of a P slice that references the
@@ -301,7 +305,11 @@ impl FakeSource {
 
 impl Source for FakeSource {
     fn set_input(&self, pad: PadState) {
-        *self.state.input.lock().unwrap_or_else(PoisonError::into_inner) = pad;
+        *self
+            .state
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = pad;
     }
 
     fn request_keyframe(&self) {
@@ -347,9 +355,15 @@ mod tests {
         // makes the next one reference an older one.
         let mut t = RefTracker::new(chiaki::session::Codec::H265, Arc::new(Log::new()));
         t.header(FAKE_HEADER);
-        assert_eq!(t.check(&mut fake_frame(1, true, 3000), 1, true), Verdict::Decode);
+        assert_eq!(
+            t.check(&mut fake_frame(1, true, 3000), 1, true),
+            Verdict::Decode
+        );
         t.decoded(1);
-        assert_eq!(t.check(&mut fake_frame(2, false, 3000), 2, false), Verdict::Decode);
+        assert_eq!(
+            t.check(&mut fake_frame(2, false, 3000), 2, false),
+            Verdict::Decode
+        );
         t.decoded(2);
         assert_eq!(
             t.check(&mut fake_frame(4, false, 3000), 4, false),

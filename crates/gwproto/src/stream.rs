@@ -181,7 +181,11 @@ pub struct MsgSender {
 impl MsgSender {
     /// Queues a message; it goes out on the next `due`.
     pub fn push(&mut self, payload: Vec<u8>) {
-        assert!(payload.len() <= MAX_MSG, "message of {} bytes", payload.len());
+        assert!(
+            payload.len() <= MAX_MSG,
+            "message of {} bytes",
+            payload.len()
+        );
         self.unacked.push_back((self.next, payload, None));
         self.next = self.next.wrapping_add(1);
     }
@@ -278,7 +282,10 @@ mod tests {
         let t = Instant::now();
         let mut tx = InputSender::default();
         let mut rx = InputReceiver::default();
-        let press = PadState { buttons: 1, ..PadState::IDLE };
+        let press = PadState {
+            buttons: 1,
+            ..PadState::IDLE
+        };
         assert!(tx.set(press));
         assert!(!tx.set(press));
         let _lost = tx.datagram(t, true);
@@ -297,7 +304,10 @@ mod tests {
         tx.datagram(t, false);
         assert!(!tx.due(t + ms(10)));
         assert!(tx.due(t + INPUT_HEARTBEAT));
-        tx.set(PadState { buttons: 2, ..PadState::IDLE });
+        tx.set(PadState {
+            buttons: 2,
+            ..PadState::IDLE
+        });
         tx.datagram(t + ms(60), true);
         assert!(!tx.due(t + ms(61)));
         assert!(tx.due(t + ms(68)));

@@ -61,6 +61,161 @@ impl Synthesis {
             s => s,
         }
     }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Synthesis::Off => 0,
+            Synthesis::Conceal => 1,
+            Synthesis::Double => 2,
+            Synthesis::Lowlat => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Synthesis {
+        match v {
+            1 => Synthesis::Conceal,
+            2 => Synthesis::Double,
+            3 => Synthesis::Lowlat,
+            _ => Synthesis::Off,
+        }
+    }
+}
+
+/// What the user asked for in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthMode {
+    /// Switches between `Double` and `Lowlat` dynamically by network health
+    /// and GPU synthesis cost (or falls back to `Conceal` when the screen
+    /// cannot fit doubled frames).
+    Auto,
+    Double,
+    Lowlat,
+    Conceal,
+    Off,
+}
+
+impl SynthMode {
+    /// Concrete mode at stream start, before runtime metrics arrive.
+    pub fn initial(self, display_hz: u32, fps: u32, weak_start: bool) -> Synthesis {
+        match self {
+            SynthMode::Auto if display_hz < 2 * fps => Synthesis::Conceal,
+            SynthMode::Auto if weak_start => Synthesis::Lowlat,
+            SynthMode::Auto => Synthesis::Double,
+            SynthMode::Double => Synthesis::Double.on_screen(display_hz, fps),
+            SynthMode::Lowlat => Synthesis::Lowlat.on_screen(display_hz, fps),
+            SynthMode::Conceal => Synthesis::Conceal,
+            SynthMode::Off => Synthesis::Off,
+        }
+    }
+}
+
+const AUTO_BAD_RTT_MS: f32 = 80.0;
+const AUTO_GOOD_RTT_MS: f32 = 65.0;
+const AUTO_MIN_PROFILE_KBPS: u32 = 8_000;
+const AUTO_LOW_MBPS: f32 = 8.0;
+const AUTO_GOOD_MBPS: f32 = 8.5;
+/// Maximum extra synthesis time (ms, beyond half a source period) allowed for
+/// `Double` in `Auto` mode.
+const AUTO_MAX_MAKE_MS: f32 = 5.0;
+const AUTO_GOOD_MAKE_MS: f32 = 4.5;
+const AUTO_TO_LOWLAT_TICKS: u8 = 2;
+const AUTO_TO_DOUBLE_TICKS: u8 = 4;
+
+/// Inputs for one [`AutoSynth::observe`] step (~every 500 ms or on profile change).
+#[derive(Debug, Clone, Copy)]
+pub struct AutoSample {
+    pub display_hz: u32,
+    pub fps: u32,
+    pub profile_kbps: u32,
+    pub rtt_ms: Option<f32>,
+    pub mbps: f32,
+    pub frames_flowing: bool,
+    pub overuse: bool,
+    pub synth_make_ms: Option<f32>,
+}
+
+/// Dynamic selector for [`SynthMode::Auto`]: uses `Lowlat` when network state
+/// is poor (high RTT or low bitrate) or GPU synthesis exceeds 5 ms, and uses
+/// `Double` when the network is healthy and synthesis stays within 5 ms.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoSynth {
+    current: Synthesis,
+    bad_ticks: u8,
+    good_ticks: u8,
+}
+
+impl AutoSynth {
+    pub fn new(initial: Synthesis) -> Self {
+        AutoSynth {
+            current: initial,
+            bad_ticks: 0,
+            good_ticks: 0,
+        }
+    }
+
+    pub fn current(&self) -> Synthesis {
+        self.current
+    }
+
+    pub fn observe(&mut self, s: AutoSample) -> Synthesis {
+        if s.display_hz < 2 * s.fps {
+            self.current = Synthesis::Conceal;
+            self.bad_ticks = 0;
+            self.good_ticks = 0;
+            return self.current;
+        }
+        let bad_profile = s.profile_kbps < AUTO_MIN_PROFILE_KBPS || s.overuse;
+        if self.current == Synthesis::Conceal || self.current == Synthesis::Off {
+            self.current = if bad_profile || s.rtt_ms.is_some_and(|r| r >= AUTO_BAD_RTT_MS) {
+                Synthesis::Lowlat
+            } else {
+                Synthesis::Double
+            };
+            self.bad_ticks = 0;
+            self.good_ticks = 0;
+        }
+        let bad_net = bad_profile
+            || s.rtt_ms.is_some_and(|r| r >= AUTO_BAD_RTT_MS)
+            || (s.frames_flowing && s.mbps < AUTO_LOW_MBPS);
+        let too_slow = s.synth_make_ms.is_some_and(|m| m > AUTO_MAX_MAKE_MS);
+        let good_net = !bad_profile
+            && s.rtt_ms.is_none_or(|r| r < AUTO_GOOD_RTT_MS)
+            && (!s.frames_flowing || s.mbps >= AUTO_GOOD_MBPS);
+        let fast_enough = s.synth_make_ms.is_none_or(|m| m <= AUTO_GOOD_MAKE_MS);
+
+        match self.current {
+            Synthesis::Double => {
+                if bad_profile {
+                    self.current = Synthesis::Lowlat;
+                    self.bad_ticks = 0;
+                    self.good_ticks = 0;
+                } else if bad_net || too_slow {
+                    self.bad_ticks = self.bad_ticks.saturating_add(1);
+                    self.good_ticks = 0;
+                    if self.bad_ticks >= AUTO_TO_LOWLAT_TICKS {
+                        self.current = Synthesis::Lowlat;
+                        self.bad_ticks = 0;
+                    }
+                } else {
+                    self.bad_ticks = 0;
+                }
+            }
+            Synthesis::Lowlat => {
+                if good_net && fast_enough {
+                    self.good_ticks = self.good_ticks.saturating_add(1);
+                    self.bad_ticks = 0;
+                    if self.good_ticks >= AUTO_TO_DOUBLE_TICKS {
+                        self.current = Synthesis::Double;
+                        self.good_ticks = 0;
+                    }
+                } else {
+                    self.good_ticks = 0;
+                }
+            }
+            Synthesis::Conceal | Synthesis::Off => {}
+        }
+        self.current
+    }
 }
 
 /// How far prediction goes past the newest picture, in pictures (FR-FI-02).
@@ -208,7 +363,11 @@ impl<M: Maker> Synth<M> {
     /// Without a maker, nothing is made, whatever the mode.
     pub fn new(mode: Synthesis, maker: Option<M>) -> Self {
         Synth {
-            mode: if maker.is_some() { mode } else { Synthesis::Off },
+            mode: if maker.is_some() {
+                mode
+            } else {
+                Synthesis::Off
+            },
             maker,
             kept: Vec::new(),
             kept_size: (0, 0),
@@ -223,6 +382,22 @@ impl<M: Maker> Synth<M> {
             double_measured: false,
             counts: Counts::default(),
         }
+    }
+
+    /// Switches the active synthesis strategy dynamically (e.g. `Auto` moving
+    /// between `Double` and `Lowlat`), keeping uploaded reference frames.
+    pub fn set_mode(&mut self, mode: Synthesis) {
+        let next = if self.maker.is_some() {
+            mode
+        } else {
+            Synthesis::Off
+        };
+        if self.mode == next {
+            return;
+        }
+        log::info!("frame synthesis mode: {:?} -> {:?}", self.mode, next);
+        self.mode = next;
+        self.prepared = None;
     }
 
     /// The picture [`Out::Made`] stands for (CPU fallback path).
@@ -284,7 +459,10 @@ impl<M: Maker> Synth<M> {
         // console's counter started over. (Lowlat or Double pre-synthesis may
         // have kept this one already, from the jitter buffer.)
         let early = self.shown.is_some_and(|s| s < pos);
-        if self.kept.last().is_some_and(|&k| k > n || (k == n && !early))
+        if self
+            .kept
+            .last()
+            .is_some_and(|&k| k > n || (k == n && !early))
             || self.shown.is_some_and(|s| s > pos + MAX_AHEAD)
         {
             self.reset();
@@ -350,10 +528,9 @@ impl<M: Maker> Synth<M> {
                 let due = clock.due(pos);
                 let mid = pos - 0.5;
                 let can_pair = shown < mid
-                    && self
-                        .kept
-                        .last()
-                        .is_some_and(|&a| n > a && n - a <= MAX_GAP && self.kept_size == (f.width, f.height));
+                    && self.kept.last().is_some_and(|&a| {
+                        n > a && n - a <= MAX_GAP && self.kept_size == (f.width, f.height)
+                    });
                 if can_pair {
                     let a = *self.kept.last().unwrap();
                     let at_est = due.map_or(now, |d| d + self.half(clock) + self.work);
@@ -498,7 +675,9 @@ impl<M: Maker> Synth<M> {
         }
         // Held up for longer than a step: go straight to the latest one due.
         let step = self.step();
-        while next + step <= b as f64 + MAX_AHEAD && show_at(next + step).is_some_and(|at| at <= now) {
+        while next + step <= b as f64 + MAX_AHEAD
+            && show_at(next + step).is_some_and(|at| at <= now)
+        {
             next += step;
         }
         let t = (next - a as f64) / (b - a) as f64;
@@ -574,8 +753,7 @@ impl<M: Maker> Synth<M> {
             self.double_overhead = overhead;
             self.double_measured = true;
         } else {
-            self.double_overhead =
-                self.double_overhead.mul_f64(0.875) + overhead.mul_f64(0.125);
+            self.double_overhead = self.double_overhead.mul_f64(0.875) + overhead.mul_f64(0.125);
         }
     }
 
@@ -602,7 +780,12 @@ impl<M: Maker> Synth<M> {
             if self.kept_size == (f.width, f.height) {
                 let started = Instant::now();
                 let ok = self.keep_and_make(f, a, seq, t);
-                let ready_at = if self.maker.as_ref().and_then(Maker::last_make_time).is_some() {
+                let ready_at = if self
+                    .maker
+                    .as_ref()
+                    .and_then(Maker::last_make_time)
+                    .is_some()
+                {
                     // Async GPU submit returned immediately: estimate completion.
                     now + self.work
                 } else {
@@ -828,7 +1011,11 @@ impl T1Maker {
     }
 
     fn ready(&mut self, width: u32, height: u32) -> Result<&mut T1> {
-        if self.t1.as_ref().is_none_or(|(_, size)| *size != (width, height)) {
+        if self
+            .t1
+            .as_ref()
+            .is_none_or(|(_, size)| *size != (width, height))
+        {
             self.t1 = None;
             self.slots = [None; 2];
             let params = if self.light {
@@ -956,13 +1143,9 @@ impl Maker for T1Maker {
         let slot = self.next;
         let sa = if a == seq { slot } else { self.find_slot(a)? };
         let sb = if b == seq { slot } else { self.find_slot(b)? };
-        let prev_ms = self.ready(f.width, f.height)?.upload_and_synthesize_gpu_async(
-            slot,
-            [&f.y, &f.u, &f.v],
-            sa,
-            sb,
-            t,
-        )?;
+        let prev_ms = self
+            .ready(f.width, f.height)?
+            .upload_and_synthesize_gpu_async(slot, [&f.y, &f.u, &f.v], sa, sb, t)?;
         self.slots[slot] = Some((seq, f.full_range, f.matrix));
         self.next ^= 1;
         self.look = (f.full_range, f.matrix);
@@ -1145,7 +1328,13 @@ mod tests {
         // 5 is shown, and predictions go on from 3 and 5.
         assert_eq!(arrive(&mut s, &b, 5, at(&b, 5.0)), "real 5");
         assert_eq!(s.kept, [3, 5]);
-        assert_eq!(s.counts, Counts { between: 0, predicted: 2 });
+        assert_eq!(
+            s.counts,
+            Counts {
+                between: 0,
+                predicted: 2
+            }
+        );
     }
 
     #[test]
@@ -1198,7 +1387,13 @@ mod tests {
         // ...then comes: held until its time, after 1.5.
         assert_eq!(arrive(&mut s, &b, 2, at(&b, 2.0) + 2 * GRACE), "-");
         assert!(s.held.is_some());
-        assert_eq!(s.counts, Counts { between: 1, predicted: 1 });
+        assert_eq!(
+            s.counts,
+            Counts {
+                between: 1,
+                predicted: 1
+            }
+        );
     }
 
     #[test]
@@ -1212,7 +1407,10 @@ mod tests {
         // Picture 1 arrives early in the jitter buffer (3 ms before due(1)):
         // tick pre-synthesizes 0.5 immediately during the wait.
         *b.waiting.borrow_mut() = Some(1);
-        assert_eq!(tick(&mut s, &b, at(&b, 1.0) - Duration::from_millis(3)), "-");
+        assert_eq!(
+            tick(&mut s, &b, at(&b, 1.0) - Duration::from_millis(3)),
+            "-"
+        );
         assert_eq!(s.maker.as_ref().unwrap().made, [(0, 1, 0.5)]);
         // When 1 comes due, 0.5 goes out immediately and 1 is held only `half`
         // (zero extra `work` delay!).
@@ -1271,7 +1469,13 @@ mod tests {
             assert_eq!(out, format!("made {p}"));
         }
         assert_eq!(s.deadline(&b), None);
-        assert_eq!(s.counts, Counts { between: 1, predicted: 5 });
+        assert_eq!(
+            s.counts,
+            Counts {
+                between: 1,
+                predicted: 5
+            }
+        );
     }
 
     #[test]
@@ -1305,6 +1509,98 @@ mod tests {
         assert_eq!(Synthesis::Off.on_screen(120, 60), Synthesis::Off);
         assert_eq!(Synthesis::Lowlat.on_screen(60, 30), Synthesis::Lowlat);
         assert_eq!(Synthesis::Lowlat.on_screen(60, 60), Synthesis::Conceal);
+    }
+
+    #[test]
+    fn auto_synth_switches_between_double_and_lowlat_by_network_and_budget() {
+        let good = AutoSample {
+            display_hz: 120,
+            fps: 60,
+            profile_kbps: 15_000,
+            rtt_ms: Some(18.0),
+            mbps: 12.0,
+            frames_flowing: true,
+            overuse: false,
+            synth_make_ms: Some(3.0),
+        };
+        let mut auto = AutoSynth::new(SynthMode::Auto.initial(120, 60, false));
+        assert_eq!(auto.current(), Synthesis::Double);
+        assert_eq!(auto.observe(good), Synthesis::Double);
+
+        // High RTT (>= 80 ms) switches to Lowlat after debounce.
+        let high_rtt = AutoSample {
+            rtt_ms: Some(95.0),
+            ..good
+        };
+        assert_eq!(auto.observe(high_rtt), Synthesis::Double);
+        assert_eq!(auto.observe(high_rtt), Synthesis::Lowlat);
+
+        // Borderline RTT (70 ms) stays in Lowlat due to hysteresis (< 65 ms needed).
+        let borderline = AutoSample {
+            rtt_ms: Some(70.0),
+            ..good
+        };
+        for _ in 0..6 {
+            assert_eq!(auto.observe(borderline), Synthesis::Lowlat);
+        }
+
+        // Healthy network + <= 4.5 ms synthesis returns to Double after steady ticks.
+        for _ in 0..3 {
+            assert_eq!(auto.observe(good), Synthesis::Lowlat);
+        }
+        assert_eq!(auto.observe(good), Synthesis::Double);
+
+        // Low bitrate (< 8 Mbps) switches to Lowlat.
+        let low_bw = AutoSample { mbps: 5.5, ..good };
+        assert_eq!(auto.observe(low_bw), Synthesis::Double);
+        assert_eq!(auto.observe(low_bw), Synthesis::Lowlat);
+        for _ in 0..4 {
+            auto.observe(good);
+        }
+        assert_eq!(auto.current(), Synthesis::Double);
+
+        // Synthesis cost > 5 ms switches to Lowlat even when network is healthy.
+        let slow_gpu = AutoSample {
+            synth_make_ms: Some(6.2),
+            ..good
+        };
+        assert_eq!(auto.observe(slow_gpu), Synthesis::Double);
+        assert_eq!(auto.observe(slow_gpu), Synthesis::Lowlat);
+
+        // Screen refresh < 2x stream fps falls back to Conceal.
+        let screen_60 = AutoSample {
+            display_hz: 60,
+            fps: 60,
+            ..good
+        };
+        assert_eq!(auto.observe(screen_60), Synthesis::Conceal);
+    }
+
+    #[test]
+    fn live_mode_switch_preserves_kept_frames_without_duplicate_halves() {
+        let b = beat();
+        let mut s = Synth::new(Synthesis::Lowlat, Some(Fake::default()));
+        assert_eq!(arrive(&mut s, &b, 0, at(&b, 0.0)), "real 0");
+        assert_eq!(arrive(&mut s, &b, 1, at(&b, 1.0)), "real 1");
+        let prep = s.deadline(&b).unwrap();
+        assert_eq!(tick(&mut s, &b, prep), "-");
+        assert_eq!(tick(&mut s, &b, at(&b, 1.5)), "made 1.5");
+
+        // Switch Lowlat -> Double right after 1.5 was shown: frame 2 doesn't
+        // re-synthesize 1.5, holds for its beat, and frame 3 interpolates 2.5.
+        s.set_mode(Synthesis::Double);
+        assert_eq!(arrive(&mut s, &b, 2, at(&b, 2.0)), "-");
+        let shows2 = s.deadline(&b).unwrap();
+        assert_eq!(tick(&mut s, &b, shows2), "real 2");
+        assert_eq!(arrive(&mut s, &b, 3, at(&b, 3.0)), "made 0.5");
+        let shows3 = s.deadline(&b).unwrap();
+
+        // Switch Double -> Lowlat while 3 is held: 3 still shows on its beat,
+        // and 4 shows immediately when due with +0 ms delay.
+        s.set_mode(Synthesis::Lowlat);
+        assert_eq!(tick(&mut s, &b, shows3), "real 3");
+        assert_eq!(arrive(&mut s, &b, 4, at(&b, 4.0)), "real 4");
+        assert_eq!(s.cost(&b).0, Duration::ZERO);
     }
 
     #[test]

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Maintainer: orionlize <orionlize@users.noreply.github.com>
+#
+# Tether for PS5: the client (tether-ps5) and the home gateway
+# (tether-ps5-gateway), from the release's source tarball
+# (packaging/source-tarball.sh). The release workflow sets _version (the
+# tag without its v) and the checksum; by hand:
+#
+#   packaging/source-tarball.sh 0.1.0 packaging/arch/
+#   cd packaging/arch && sed -i 's/^_version=.*/_version=0.1.0/' PKGBUILD
+#   updpkgsums && makepkg -si
+
+pkgbase=tether-ps5
+pkgname=(tether-ps5 tether-ps5-gateway)
+_version=0.0.0
+# pkgver allows no hyphens: 0.2.0-rc.1 becomes 0.2.0_rc.1.
+pkgver=${_version//-/_}
+pkgrel=1
+pkgdesc='PS5 Remote Play over weak networks: a Linux client and a home gateway'
+arch=(x86_64 aarch64)
+url='https://github.com/orionlize/tether-ps5'
+license=(AGPL-3.0-only)
+makedepends=(
+  cargo clang pkgconf shaderc
+  openssl opus ffmpeg sdl3
+  libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig freetype2
+)
+# The C glue goes through rustc's link step: GCC's LTO objects would not.
+options=(!lto)
+source=("$url/releases/download/v$_version/$pkgbase-$_version.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgbase-$_version"
+  local host
+  host="$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --target "$host"
+  cargo fetch --locked --target "$host" --manifest-path client/Cargo.toml
+}
+
+build() {
+  cd "$pkgbase-$_version"
+  export CARGO_TARGET_DIR="$PWD/target" TETHER_VERSION="$_version"
+  # No build paths in the binaries (panic messages, C asserts).
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/build"
+  export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$PWD=/build"
+  cargo build --frozen --release -p ps-gateway
+  cargo build --frozen --release --manifest-path client/Cargo.toml
+}
+
+check() {
+  cd "$pkgbase-$_version"
+  export CARGO_TARGET_DIR="$PWD/target"
+  # The client's tests build GPUI's test platform; CI runs them.
+  cargo test --frozen --release -p ps-gateway -p gwproto -p consoles
+}
+
+package_tether-ps5() {
+  pkgdesc='PS5 Remote Play over weak networks: the Linux client'
+  depends=(
+    gcc-libs glibc openssl opus ffmpeg sdl3 vulkan-icd-loader
+    libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig freetype2
+    noto-fonts-cjk
+  )
+  optdepends=(
+    'vulkan-driver: the picture and frame doubling run on the GPU'
+    'iw: Wi-Fi power saving and band checks on 诊断'
+    'tailscale: play away from home through the gateway'
+  )
+  cd "$pkgbase-$_version"
+  install -Dm755 target/release/client "$pkgdir/usr/bin/tether"
+  install -Dm644 packaging/tether.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 packaging/tether.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}
+
+package_tether-ps5-gateway() {
+  pkgdesc='PS5 Remote Play over weak networks: the home gateway next to the console'
+  depends=(gcc-libs glibc openssl opus)
+  optdepends=('tailscale: reach the gateway from outside the home')
+  cd "$pkgbase-$_version"
+  install -Dm755 target/release/ps-gateway "$pkgdir/usr/bin/ps-gateway"
+  sed 's|/usr/local/bin/|/usr/bin/|' deploy/ps-gateway.service \
+    | install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/ps-gateway.service"
+  install -Dm644 deploy/ps-gateway.conf -t "$pkgdir/usr/share/doc/$pkgname"
+  install -Dm644 docs/gateway.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

@@ -190,21 +190,40 @@ impl ByeReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body<'a> {
-    Hello { token: [u8; TOKEN_LEN] },
+    Hello {
+        token: [u8; TOKEN_LEN],
+    },
     Welcome,
     Video(VideoShard<'a>),
     /// Opus frames, newest (`seq`) first, then the ones before it again, so
     /// a lost datagram costs nothing.
-    Audio { seq: u32, frames: Vec<&'a [u8]> },
-    Msg { seq: u32, payload: &'a [u8] },
-    Ack { next: u32 },
+    Audio {
+        seq: u32,
+        frames: Vec<&'a [u8]>,
+    },
+    Msg {
+        seq: u32,
+        payload: &'a [u8],
+    },
+    Ack {
+        next: u32,
+    },
     /// Controller states, newest (`seq`) first, then the ones before it.
-    Input { seq: u32, states: Vec<PadState> },
+    Input {
+        seq: u32,
+        states: Vec<PadState>,
+    },
     Feedback(Feedback),
     Ping,
     /// Answers a ping: its `time_us`, for the pinger's round trip.
-    Pong { echo_us: u32 },
-    Probe { id: u16, index: u16, count: u16 },
+    Pong {
+        echo_us: u32,
+    },
+    Probe {
+        id: u16,
+        index: u16,
+        count: u16,
+    },
     Bye(ByeReason),
 }
 
@@ -553,7 +572,9 @@ mod tests {
 
     #[test]
     fn every_kind_round_trips() {
-        round_trip(Body::Hello { token: [7; TOKEN_LEN] });
+        round_trip(Body::Hello {
+            token: [7; TOKEN_LEN],
+        });
         round_trip(Body::Welcome);
         let data = vec![9u8; SHARD_LEN];
         round_trip(Body::Video(VideoShard {

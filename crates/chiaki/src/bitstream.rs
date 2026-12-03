@@ -55,7 +55,9 @@ impl Bitstream {
     pub fn header(&mut self, data: &[u8]) -> bool {
         let mut copy = data.to_vec();
         // SAFETY: copy is valid for its length; chiaki only reads it.
-        unsafe { sys::chiaki_bitstream_header(&mut *self.raw, copy.as_mut_ptr(), copy.len() as u32) }
+        unsafe {
+            sys::chiaki_bitstream_header(&mut *self.raw, copy.as_mut_ptr(), copy.len() as u32)
+        }
     }
 
     pub fn slice(&mut self, frame: &[u8]) -> Option<Slice> {
@@ -106,9 +108,14 @@ pub enum Verdict {
     Decode,
     /// Its reference was lost; it now points at an older frame we have
     /// (some smearing until the next clean frame, instead of a freeze).
-    Rewritten { missing: u16, now: u16 },
+    Rewritten {
+        missing: u16,
+        now: u16,
+    },
     /// It needs a frame we don't have, and no older one will do.
-    Drop { missing: u16 },
+    Drop {
+        missing: u16,
+    },
     /// Waiting for a keyframe; this isn't one.
     WaitKey,
 }
@@ -166,10 +173,18 @@ impl RefTracker {
             self.waiting_for_key = false;
             return Verdict::Decode;
         }
-        let slice = if self.parsing { self.bitstream.slice(frame) } else { None };
+        let slice = if self.parsing {
+            self.bitstream.slice(frame)
+        } else {
+            None
+        };
         let Some(slice) = slice else {
             // Can't tell; let the decoder try.
-            return if self.waiting_for_key { Verdict::WaitKey } else { Verdict::Decode };
+            return if self.waiting_for_key {
+                Verdict::WaitKey
+            } else {
+                Verdict::Decode
+            };
         };
         if slice.kind == SliceType::I {
             self.waiting_for_key = false;
@@ -181,7 +196,9 @@ impl RefTracker {
         if slice.kind != SliceType::P || slice.reference_frame == 0xff {
             return Verdict::Decode;
         }
-        let missing = index.wrapping_sub(slice.reference_frame as u16).wrapping_sub(1);
+        let missing = index
+            .wrapping_sub(slice.reference_frame as u16)
+            .wrapping_sub(1);
         if self.have(missing) {
             return Verdict::Decode;
         }
@@ -189,7 +206,10 @@ impl RefTracker {
             let older = index.wrapping_sub(i as u16).wrapping_sub(1);
             if self.have(older) {
                 if self.bitstream.set_reference_frame(frame, i) {
-                    return Verdict::Rewritten { missing, now: older };
+                    return Verdict::Rewritten {
+                        missing,
+                        now: older,
+                    };
                 }
                 break;
             }

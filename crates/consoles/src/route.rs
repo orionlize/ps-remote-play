@@ -53,8 +53,9 @@ pub fn to(addr: &str) -> io::Result<Route> {
     let sock = UdpSocket::bind(any)?;
     sock.connect(dest)?;
     let local = sock.local_addr()?.ip();
-    let (iface, flags) = interface_with(local)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no interface has {local}")))?;
+    let (iface, flags) = interface_with(local)?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("no interface has {local}"))
+    })?;
     let mtu = std::fs::read_to_string(format!("/sys/class/net/{iface}/mtu"))
         .ok()
         .and_then(|s| s.trim().parse().ok());
@@ -131,7 +132,9 @@ unsafe fn ip_of(sa: *const libc::sockaddr) -> Option<IpAddr> {
         match libc::c_int::from((*sa).sa_family) {
             libc::AF_INET => {
                 let sin = &*sa.cast::<libc::sockaddr_in>();
-                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))))
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))))
             }
             libc::AF_INET6 => {
                 let sin6 = &*sa.cast::<libc::sockaddr_in6>();
@@ -152,7 +155,9 @@ mod tests {
         assert!(is_tailscale_ip("100.127.0.1".parse().unwrap()));
         assert!(!is_tailscale_ip("100.128.0.1".parse().unwrap()));
         assert!(!is_tailscale_ip("100.63.0.1".parse().unwrap()));
-        assert!(is_tailscale_ip("fd7a:115c:a1e0::cf28:b166".parse().unwrap()));
+        assert!(is_tailscale_ip(
+            "fd7a:115c:a1e0::cf28:b166".parse().unwrap()
+        ));
         assert!(!is_tailscale_ip("192.168.3.29".parse().unwrap()));
     }
 
@@ -162,10 +167,30 @@ mod tests {
         let wifi = libc::IFF_UP | libc::IFF_BROADCAST | libc::IFF_MULTICAST;
         let tun = libc::IFF_UP | libc::IFF_POINTOPOINT | libc::IFF_NOARP;
         assert_eq!(classify("wld0", lan, wifi), Via::Lan);
-        assert_eq!(classify("tailscale0", "100.94.177.101".parse().unwrap(), tun), Via::Tailscale);
-        assert_eq!(classify("tun0", "10.0.85.2".parse().unwrap(), tun), Via::Tunnel);
-        assert_eq!(classify("wg0", "10.8.0.2".parse().unwrap(), libc::IFF_UP | libc::IFF_NOARP), Via::Tunnel);
-        assert_eq!(classify("lo", "127.0.0.1".parse().unwrap(), libc::IFF_UP | libc::IFF_LOOPBACK), Via::Lan);
+        assert_eq!(
+            classify("tailscale0", "100.94.177.101".parse().unwrap(), tun),
+            Via::Tailscale
+        );
+        assert_eq!(
+            classify("tun0", "10.0.85.2".parse().unwrap(), tun),
+            Via::Tunnel
+        );
+        assert_eq!(
+            classify(
+                "wg0",
+                "10.8.0.2".parse().unwrap(),
+                libc::IFF_UP | libc::IFF_NOARP
+            ),
+            Via::Tunnel
+        );
+        assert_eq!(
+            classify(
+                "lo",
+                "127.0.0.1".parse().unwrap(),
+                libc::IFF_UP | libc::IFF_LOOPBACK
+            ),
+            Via::Lan
+        );
     }
 
     #[test]

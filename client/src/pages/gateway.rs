@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! 连接家里的网关: the devices `tailscale status` shows, each with 连接
-//! (asks it whether it runs a gateway), or an address typed in; and the
-//! gateway in use, with the way back to home-network-only. Artboard
-//! "AddGateway".
+//! 连接家里的网关: the gateways a scan of this computer's networks finds,
+//! each with 连接, or an address typed in; and the gateway in use, with the
+//! way back to home-network-only. How the networks are joined (LAN, VPN,
+//! overlay) is the user's business. Artboard "AddGateway".
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*,
+    px,
+};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{Disableable as _, IconName, h_flex, v_flex};
 
 use crate::app::{AppView, Page, Screen};
-use crate::model::*;
 use crate::theme as t;
 use crate::ui::{self, Rich, Tone};
 
@@ -26,11 +28,13 @@ impl AppView {
                     .font_weight(FontWeight::BOLD)
                     .child(crate::APP_NAME),
             )
-            .child(div().ml_auto().child(
-                ui::link("gateway-back", "返回主机").on_click(cx.listener(|this, _, _, cx| {
-                    this.go(Screen::Main(Page::Hosts), cx)
-                })),
-            ));
+            .child(
+                div()
+                    .ml_auto()
+                    .child(ui::link("gateway-back", "返回主机").on_click(
+                        cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Hosts), cx)),
+                    )),
+            );
 
         let intro = v_flex()
             .child(
@@ -40,7 +44,7 @@ impl AppView {
                     .font_weight(FontWeight::BOLD)
                     .child("连接家里的网关"),
             )
-            .child(ui::muted("网关是放在家里、和 PS5 接在同一个局域网的常开设备，比如 NAS、软路由或迷你主机。你在外面时，客户端经 Tailscale 连到网关，由网关接住 PS5 的画面再转给你。").mt(px(8.)))
+            .child(ui::muted("网关是放在家里、和 PS5 接在同一个局域网的常开设备，比如 NAS、软路由或迷你主机。它接住 PS5 的画面再转给你；这台电脑只要能连到网关的地址就行，在家走局域网，在外面走你自己的组网。").mt(px(8.)))
             .child(
                 h_flex().mt(px(8.)).child(
                     div()
@@ -54,12 +58,8 @@ impl AppView {
                         .child("怎么部署网关")
                         .child(ui::icon(IconName::ExternalLink, 14., t::accent_text()))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.notify(window, cx, "部署指南在仓库的 docs/gateway.md：systemd 或 Docker，配对，Tailscale 和 Peer Relay");
+                            this.notify(window, cx, "部署指南在仓库的 docs/gateway.md：安装、systemd 或 Docker、配对");
                         })),
-                ).child(
-                    ui::link("gateway-relay-guide", "在外面总走 DERP？部署 Peer Relay")
-                        .ml(px(20.))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_relay_guide(cx))),
                 ),
             );
 
@@ -76,83 +76,21 @@ impl AppView {
                 gpui_kit_assets::IconName::Server,
                 Rich::new()
                     .strong(&format!("正在用网关 {}", gw.name), t::text())
-                    .color(&format!(" · {} · {}", gw.address, gw.path.label()), t::muted()),
+                    .color(
+                        &format!(" · {} · {}", gw.address, gw.path.label()),
+                        t::muted(),
+                    ),
                 Some(
                     ui::secondary_button("gateway-forget", "不用网关")
-                        .on_click(cx.listener(|this, _, window, cx| this.forget_gateway(window, cx)))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.forget_gateway(window, cx)),
+                        )
                         .into_any_element(),
                 ),
             ));
         }
 
-        match &self.tailscale {
-            Tailscale::Running { device } => {
-                column = column
-                    .child(ui::notice(
-                        Tone::Ok,
-                        IconName::Check,
-                        Rich::new()
-                            .strong("本机 Tailscale 已连接", t::ok())
-                            .color(&format!(" · 设备名 {device}"), t::muted()),
-                        None,
-                    ))
-                    .child(self.device_list(cx));
-            }
-            missing => {
-                let checking = self.busy.tailscale;
-                let (title, body) = match missing {
-                    Tailscale::NotInstalled => (
-                        "没有检测到 Tailscale",
-                        "在外面连网关要用 Tailscale：先在本机安装（tailscale.com/download）并登录，网关和这台电脑要在同一个 Tailscale 网络里。装好后运行：",
-                    ),
-                    _ => (
-                        "本机 Tailscale 没在运行",
-                        "在外面连网关要用 Tailscale，网关和这台电脑要在同一个 Tailscale 网络里。运行：",
-                    ),
-                };
-                column = column.child(
-                    v_flex()
-                        .gap(px(12.))
-                        .px(px(18.))
-                        .py(px(16.))
-                        .rounded(px(12.))
-                        .bg(t::warn_bg())
-                        .border_1()
-                        .border_color(t::warn_line())
-                        .child(
-                            h_flex()
-                                .gap(px(10.))
-                                .child(ui::icon(IconName::TriangleAlert, 18., t::warn()))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t::warn())
-                                        .child(title),
-                                ),
-                        )
-                        .child(div().child(body))
-                        .child(ui::command_line(
-                            "copy-ts-up",
-                            "sudo tailscale up",
-                            cx.listener(|this, _, window, cx| this.copy("sudo tailscale up", window, cx)),
-                        ))
-                        .child(
-                            h_flex().child(
-                                ui::warn_button(
-                                    "ts-recheck",
-                                    if checking { "正在检测…" } else { "重新检测" },
-                                )
-                                .h(px(36.))
-                                .px(px(14.))
-                                .loading(checking)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.refresh_tailscale(window, cx)
-                                })),
-                            ),
-                        ),
-                );
-            }
-        }
+        column = column.child(self.found_list(cx));
 
         let rule = || div().flex_1().h(px(1.)).bg(t::divider());
         column = column.child(
@@ -171,7 +109,7 @@ impl AppView {
                 div()
                     .text_size(px(13.))
                     .text_color(t::muted())
-                    .child("MagicDNS 名称、Tailscale IP，或网关在家里局域网的 IP"),
+                    .child("网关的 IP 或主机名，可以带端口（默认 9420）"),
             )
             .child(
                 h_flex()
@@ -186,20 +124,27 @@ impl AppView {
                         ),
                     )
                     .child(
-                        ui::secondary_button("gateway-manual", if self.busy.gateway { "正在连接…" } else { "连接" })
-                            .px(px(16.))
-                            .loading(self.busy.gateway)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.connect_manual_gateway(window, cx)),
-                            ),
+                        ui::secondary_button(
+                            "gateway-manual",
+                            if self.busy.gateway {
+                                "正在连接…"
+                            } else {
+                                "连接"
+                            },
+                        )
+                        .px(px(16.))
+                        .loading(self.busy.gateway)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.connect_manual_gateway(window, cx)
+                        })),
                     ),
             );
         if let Some(error) = &self.gateway_error {
             manual = manual.child(ui::banner(Tone::Error, None, error, None));
         }
-        manual = manual.child(
-            ui::small("在家里可以直接填网关的局域网 IP（比如 192.168.1.2），不用 Tailscale。"),
-        );
+        manual = manual.child(ui::small(
+            "扫描只看这台电脑所在的网段。网关在别的网段，或经组网只能按名称访问时，在这里填。",
+        ));
         column = column.child(manual);
 
         v_flex()
@@ -217,31 +162,28 @@ impl AppView {
             .into_any_element()
     }
 
-    fn device_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rescanning = self.busy.tailscale;
-        let count = self.devices.len();
+    fn found_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scanning = self.busy.scanning;
+        let found = self.found_gateways.as_deref().unwrap_or_default();
+        let count = found.len();
         let busy = self.busy.gateway;
-        let current = self.gateway.as_ref().map(|g| g.address.as_str());
-        let rows = self.devices.iter().enumerate().map(|(i, d)| {
-            let online = d.status == DeviceStatus::Online;
-            // MagicDNS names survive address changes; the IP when there's none.
-            let addr = if d.magic_dns.is_empty() { d.ip.clone() } else { d.magic_dns.clone() };
-            let in_use = current.is_some_and(|c| c == addr || c == d.ip || c == d.name);
+        let current = self.gateway.as_ref();
+        let rows = found.iter().enumerate().map(|(i, gw)| {
+            let in_use = current.is_some_and(|c| c.id == gw.id);
             let action = if in_use {
-                ui::dot_label("正在用", t::ok()).text_size(px(13.)).into_any_element()
+                ui::dot_label("正在用", t::ok())
+                    .text_size(px(13.))
+                    .into_any_element()
             } else {
-                ui::secondary_button(("device-connect", i), "连接")
-                    .disabled(!online || busy)
+                let addr = gw.address.clone();
+                ui::secondary_button(("found-connect", i), "连接")
+                    .disabled(busy)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.connect_gateway(addr.clone(), true, window, cx)
                     }))
                     .into_any_element()
             };
-            let icon = match d.kind {
-                DeviceKind::Server => gpui_kit_assets::IconName::Server,
-                DeviceKind::Computer => gpui_kit_assets::IconName::Monitor,
-                DeviceKind::Phone => gpui_kit_assets::IconName::Smartphone,
-            };
+            let rtt = gw.rtt_ms.map_or(String::new(), |ms| format!(" · {ms} ms"));
             h_flex()
                 .flex_wrap()
                 .gap_x(px(14.))
@@ -250,32 +192,37 @@ impl AppView {
                 .py(px(14.))
                 .when(i + 1 < count, |r| r.border_b_1().border_color(t::divider()))
                 .child(ui::icon_tile(
-                    icon,
+                    gpui_kit_assets::IconName::Server,
                     36.,
-                    if online { t::text() } else { t::subtle() },
+                    t::text(),
                 ))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w(px(220.))
-                        .child(div().font_weight(FontWeight::MEDIUM).child(d.name.clone()))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(gw.name.clone()))
                         .child(
                             h_flex()
                                 .text_size(px(12.))
                                 .line_height(px(18.))
                                 .text_color(t::muted())
-                                .child(div().font_family(t::MONO_FONT).child(d.ip.clone()))
-                                .child(if online { " · 在线" } else { " · 离线" }),
+                                .child(div().font_family(t::MONO_FONT).child(gw.address.clone()))
+                                .child(format!(" · v{}{rtt}", gw.version)),
                         ),
                 )
                 .child(action)
         });
         let empty = (count == 0).then(|| {
             div()
+                .debug_selector(|| "found-empty".into())
                 .px(px(18.))
                 .py(px(14.))
                 .text_color(t::muted())
-                .child("这个 Tailscale 网络里还没有别的设备。")
+                .child(if scanning || self.found_gateways.is_none() {
+                    "正在扫描…"
+                } else {
+                    "这台电脑所在的网段里没找到网关。确认网关在运行，或在下面手动填写地址。"
+                })
         });
         ui::card()
             .overflow_hidden()
@@ -287,18 +234,18 @@ impl AppView {
                     .py(px(14.))
                     .border_b_1()
                     .border_color(t::divider())
-                    .child(ui::section_title("Tailscale 网络里的设备"))
+                    .child(ui::section_title("找到的网关"))
                     .child(
+                        div().debug_selector(|| "rescan".into()).child(
                         Button::new("rescan")
                             .icon(IconName::RefreshCw)
                             .ghost()
-                            .loading(rescanning)
+                            .loading(scanning)
                             .tooltip("重新扫描")
                             .accessibility_label("重新扫描")
                             .size(px(32.))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh_tailscale(window, cx)
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.scan_gateways(cx))),
+                        ),
                     ),
             )
             .children(rows)
@@ -311,7 +258,7 @@ impl AppView {
                     .border_t_1()
                     .border_color(t::divider())
                     .child(ui::small(
-                        "列出本机 Tailscale 能看到的设备。点「连接」会问它上面有没有网关在跑（端口 9420）；网关不另做授权，能连上就能用。",
+                        "在这台电脑所在的每个网段（局域网、VPN 或组网网卡）里问端口 9420 上有没有网关；网关不另做授权，能连上就能用。",
                     )),
             )
     }

@@ -15,7 +15,7 @@
 use std::ffi::{CStr, c_void};
 use std::io::Cursor;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,15 @@ use ash::vk;
 use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
-    wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
+    wl_compositor::WlCompositor,
+    wl_output::{self, WlOutput},
+    wl_region::WlRegion,
+    wl_registry::WlRegistry,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
+    wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
@@ -38,6 +43,7 @@ use wayland_protocols::wp::viewporter::client::{
 use super::hud::{self, Bitmap, Hud};
 use super::jitter::JitterBuffer;
 use super::native::{Matrix, Picture};
+use super::stalls;
 use super::synth::{Clock, GpuPicture, Maker, Out, Synth, Synthesis, T1Maker};
 
 const VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.spv"));
@@ -140,10 +146,14 @@ pub struct Plane {
     pub made: AtomicU64,
     /// Pictures dropped before they were shown: overtaken, or caught up on.
     pub skipped: AtomicU64,
+    /// When pictures went up, and what held them up, for the report.
+    pub stalls: Mutex<stalls::Watch>,
     pub error: Mutex<Option<String>>,
-    /// What to make (synth), and the pictures' size if known ahead, to set
-    /// up for it before the first.
-    synthesis: Synthesis,
+    /// Display refresh rate in Hz (updated from `wl_output` on Wayland).
+    display_hz: AtomicU32,
+    /// What to make (synth), updated dynamically in `Auto` mode; and the
+    /// pictures' size if known ahead, to set up for it before the first.
+    synthesis: AtomicU8,
     expect: Option<(u32, u32)>,
 }
 
@@ -154,7 +164,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Plane {
     /// For a stream of `fps` frames a second, holding pictures back at most
     /// `jitter_cap`, with `synthesis` on pictures of size `expect`.
-    pub fn new(fps: u32, jitter_cap: Duration, synthesis: Synthesis, expect: Option<(u32, u32)>) -> Plane {
+    pub fn new(
+        fps: u32,
+        jitter_cap: Duration,
+        synthesis: Synthesis,
+        expect: Option<(u32, u32)>,
+    ) -> Plane {
         Plane {
             slot: Mutex::new(Slot {
                 jitter: JitterBuffer::new(fps, jitter_cap, Instant::now()),
@@ -171,10 +186,42 @@ impl Plane {
             presented: AtomicU64::default(),
             made: AtomicU64::default(),
             skipped: AtomicU64::default(),
+            stalls: Mutex::default(),
             error: Mutex::default(),
-            synthesis,
+            display_hz: AtomicU32::new(60),
+            synthesis: AtomicU8::new(synthesis.to_u8()),
             expect,
         }
+    }
+
+    pub fn synthesis(&self) -> Synthesis {
+        Synthesis::from_u8(self.synthesis.load(Ordering::Acquire))
+    }
+
+    pub fn set_synthesis(&self, synthesis: Synthesis) {
+        let prev = self.synthesis.swap(synthesis.to_u8(), Ordering::AcqRel);
+        if prev != synthesis.to_u8() {
+            self.ready.notify_all();
+        }
+    }
+
+    pub fn display_hz(&self) -> u32 {
+        self.display_hz.load(Ordering::Relaxed)
+    }
+
+    pub fn set_display_hz(&self, hz: u32) {
+        self.display_hz.store(hz.max(30), Ordering::Relaxed);
+    }
+
+    /// A picture went up now (or, with nothing to show it on, was decoded).
+    pub fn note_shown(&self) {
+        let period = lock(&self.slot).jitter.period();
+        lock(&self.stalls).shown(Instant::now(), period);
+    }
+
+    /// Something that may hold the picture up happened now.
+    pub fn note(&self, mark: stalls::Mark) {
+        lock(&self.stalls).mark(Instant::now(), mark);
     }
 
     /// How long pictures are held back now.
@@ -193,7 +240,10 @@ impl Plane {
         frame.matrix = pic.matrix;
         let (cw, ch) = frame.chroma();
         let dims = [(pic.width, pic.height), (cw, ch), (cw, ch)];
-        for (i, dst) in [&mut frame.y, &mut frame.u, &mut frame.v].into_iter().enumerate() {
+        for (i, dst) in [&mut frame.y, &mut frame.u, &mut frame.v]
+            .into_iter()
+            .enumerate()
+        {
             let (w, h) = (dims[i].0 as usize, dims[i].1 as usize);
             let (src, stride) = pic.planes[i];
             dst.clear();
@@ -269,11 +319,15 @@ impl Plane {
     pub fn synth_cost(&self) -> (Duration, Option<Duration>) {
         let delay = Duration::from_micros(self.synth_delay_us.load(Ordering::Relaxed));
         let make = self.synth_make_us.load(Ordering::Relaxed);
-        (delay, (make != u64::MAX).then(|| Duration::from_micros(make)))
+        (
+            delay,
+            (make != u64::MAX).then(|| Duration::from_micros(make)),
+        )
     }
 
     fn set_synth_cost(&self, (delay, make): (Duration, Option<Duration>)) {
-        self.synth_delay_us.store(delay.as_micros() as u64, Ordering::Relaxed);
+        self.synth_delay_us
+            .store(delay.as_micros() as u64, Ordering::Relaxed);
         let make = make.map_or(u64::MAX, |m| m.as_micros() as u64);
         self.synth_make_us.store(make, Ordering::Relaxed);
     }
@@ -363,7 +417,10 @@ pub fn spawn(surface: Surface, plane: Arc<Plane>) -> std::thread::JoinHandle<()>
         .expect("spawning the video thread")
 }
 
-struct State;
+#[derive(Default)]
+struct State {
+    refresh_mhz: u32,
+}
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(
@@ -376,6 +433,27 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     ) {
     }
 }
+impl Dispatch<WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Mode {
+            flags: WEnum::Value(flags),
+            refresh,
+            ..
+        } = event
+            && flags.contains(wl_output::Mode::Current)
+            && refresh > 0
+        {
+            state.refresh_mhz = state.refresh_mhz.max(refresh as u32);
+        }
+    }
+}
 delegate_noop!(State: WlCompositor);
 delegate_noop!(State: WlSubcompositor);
 delegate_noop!(State: WlSubsurface);
@@ -385,6 +463,16 @@ delegate_noop!(State: WpViewport);
 delegate_noop!(State: ZwpIdleInhibitManagerV1);
 delegate_noop!(State: ZwpIdleInhibitorV1);
 delegate_noop!(State: ignore WlSurface);
+
+fn apply_output_refresh(state: &mut State, plane: &Plane) {
+    let mhz = std::mem::take(&mut state.refresh_mhz);
+    if mhz > 0 {
+        let hz = ((mhz as f64) / 1000.0).round() as u32;
+        if hz >= 30 {
+            plane.set_display_hz(hz);
+        }
+    }
+}
 
 fn run(handles: Surface, plane: &Arc<Plane>) -> Result<()> {
     // Our own queue on GPUI's connection.
@@ -397,6 +485,16 @@ fn run(handles: Surface, plane: &Arc<Plane>) -> Result<()> {
     let subcompositor: WlSubcompositor = globals.bind(&qh, 1..=1, ())?;
     let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ())?;
     let idle: Option<ZwpIdleInhibitManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let outputs: Vec<WlOutput> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == WlOutput::interface().name)
+            .map(|g| {
+                globals
+                    .registry()
+                    .bind::<WlOutput, _, _>(g.name, g.version.min(4), &qh, ())
+            })
+            .collect()
+    });
 
     // SAFETY: the pointer is GPUI's live wl_surface.
     let parent_id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handles.surface.cast()) }
@@ -418,8 +516,9 @@ fn run(handles: Surface, plane: &Arc<Plane>) -> Result<()> {
     // screen on while the video shows.
     let inhibitor = idle.as_ref().map(|m| m.create_inhibitor(&child, &qh, ()));
     conn.flush()?;
-    let mut state = State;
+    let mut state = State::default();
     queue.roundtrip(&mut state)?;
+    apply_output_refresh(&mut state, plane);
     {
         let mut layer = Layer {
             conn: conn.clone(),
@@ -431,15 +530,19 @@ fn run(handles: Surface, plane: &Arc<Plane>) -> Result<()> {
         *lock(&plane.layer) = Some(layer);
     }
 
-    let result = Gpu::new(handles.display, child.id().as_ptr().cast())
-        .and_then(|mut gpu| {
-            let r = gpu.run(plane, &mut queue, &mut state, &conn, &viewport);
-            gpu.destroy();
-            r
-        });
+    let result = Gpu::new(handles.display, child.id().as_ptr().cast()).and_then(|mut gpu| {
+        let r = gpu.run(plane, &mut queue, &mut state, &conn, &viewport);
+        gpu.destroy();
+        r
+    });
 
     // No restacking from the app once the subsurface is going.
     lock(&plane.layer).take();
+    for o in outputs {
+        if o.version() >= 3 {
+            o.release();
+        }
+    }
     if let Some(i) = inhibitor {
         i.destroy();
     }
@@ -684,10 +787,10 @@ impl Gpu {
         if t1_capable {
             dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
-        let enabled_features = vk::PhysicalDeviceFeatures::default()
-            .shader_storage_image_extended_formats(t1_capable);
-        let mut enabled_vk12 = vk::PhysicalDeviceVulkan12Features::default()
-            .shader_float16(shader_float16);
+        let enabled_features =
+            vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(t1_capable);
+        let mut enabled_vk12 =
+            vk::PhysicalDeviceVulkan12Features::default().shader_float16(shader_float16);
         let mut dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&dev_exts)
@@ -706,7 +809,11 @@ impl Gpu {
         let format = formats
             .iter()
             .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
-            .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
+            .or_else(|| {
+                formats
+                    .iter()
+                    .find(|f| f.format == vk::Format::R8G8B8A8_UNORM)
+            })
             .or_else(|| formats.first())
             .copied()
             .context("the window offers no formats")?;
@@ -893,7 +1000,10 @@ impl Gpu {
 
             let module = |spv: &[u8]| -> Result<vk::ShaderModule> {
                 let code = ash::util::read_spv(&mut Cursor::new(spv))?;
-                Ok(d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?)
+                Ok(d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                )?)
             };
             let vs = module(VERT_SPV)?;
             let fs = module(FRAG_SPV)?;
@@ -964,8 +1074,8 @@ impl Gpu {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let mut attachment =
-            vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
+        let mut attachment = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
         if blend {
             attachment = attachment
                 .blend_enable(true)
@@ -992,8 +1102,10 @@ impl Gpu {
             .layout(layout)
             .render_pass(self.render_pass)];
         // SAFETY: the infos are valid and reference live objects.
-        let pipelines =
-            unsafe { self.device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) };
+        let pipelines = unsafe {
+            self.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+        };
         Ok(pipelines.map_err(|(_, e)| e)?[0])
     }
 
@@ -1005,7 +1117,11 @@ impl Gpu {
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
-                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
@@ -1024,9 +1140,10 @@ impl Gpu {
                 t.memory = d.allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(req.size)
-                        .memory_type_index(
-                            self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?,
-                        ),
+                        .memory_type_index(self.memory_type(
+                            req.memory_type_bits,
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                        )?),
                     None,
                 )?;
                 d.bind_image_memory(image, t.memory, 0)?;
@@ -1079,7 +1196,8 @@ impl Gpu {
                         .allocation_size(req.size)
                         .memory_type_index(self.memory_type(
                             req.memory_type_bits,
-                            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
                         )?),
                     None,
                 )?;
@@ -1109,7 +1227,12 @@ impl Gpu {
     }
 
     /// Points a descriptor set's bindings 0.. at these views.
-    fn bind_textures(&self, set: vk::DescriptorSet, views: &[vk::ImageView], layout: vk::ImageLayout) {
+    fn bind_textures(
+        &self,
+        set: vk::DescriptorSet,
+        views: &[vk::ImageView],
+        layout: vk::ImageLayout,
+    ) {
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = views
             .iter()
             .map(|&v| {
@@ -1157,8 +1280,14 @@ impl Gpu {
                 caps.current_extent
             } else {
                 vk::Extent2D {
-                    width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width.max(1)),
-                    height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height.max(1)),
+                    width: width.clamp(
+                        caps.min_image_extent.width,
+                        caps.max_image_extent.width.max(1),
+                    ),
+                    height: height.clamp(
+                        caps.min_image_extent.height,
+                        caps.max_image_extent.height.max(1),
+                    ),
                 }
             };
             let mut count = caps.min_image_count.max(3);
@@ -1214,18 +1343,21 @@ impl Gpu {
                 )?;
                 chain.views.push(view);
                 let attachments = [view];
-                chain.framebuffers.push(self.device.create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(self.render_pass)
-                        .attachments(&attachments)
-                        .width(extent.width)
-                        .height(extent.height)
-                        .layers(1),
-                    None,
-                )?);
-                chain
-                    .rendered
-                    .push(self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+                chain.framebuffers.push(
+                    self.device.create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(self.render_pass)
+                            .attachments(&attachments)
+                            .width(extent.width)
+                            .height(extent.height)
+                            .layers(1),
+                        None,
+                    )?,
+                );
+                chain.rendered.push(
+                    self.device
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?,
+                );
             }
             self.chain = Some(chain);
         }
@@ -1309,7 +1441,11 @@ impl Gpu {
                 return Err(e);
             }
         };
-        self.bind_textures(self.hud_set, &[tex.view], vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.bind_textures(
+            self.hud_set,
+            &[tex.view],
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
         self.hud = Some(HudTex {
             tex,
             staging,
@@ -1340,7 +1476,9 @@ impl Gpu {
         }
         let h = self.hud.as_mut().expect("made above");
         // SAFETY: staging holds cap.0 × cap.1 pixels, at least the bitmap's.
-        unsafe { std::ptr::copy_nonoverlapping(bmp.pixels.as_ptr(), h.staging.mapped, bmp.pixels.len()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(bmp.pixels.as_ptr(), h.staging.mapped, bmp.pixels.len())
+        };
         h.shown = Some((bmp.x, bmp.y, bmp.width, bmp.height));
         h.dirty = true;
         Ok(())
@@ -1365,7 +1503,8 @@ impl Gpu {
         let mut repaint = false;
         // T1 too: share our Vulkan device for zero-readback NV12 rendering when
         // supported, falling back to a standalone device otherwise.
-        let maker = match plane.synthesis {
+        let initial_synth = plane.synthesis();
+        let maker = match initial_synth {
             Synthesis::Off => None,
             mode => {
                 let started = Instant::now();
@@ -1387,9 +1526,8 @@ impl Gpu {
                     None
                 };
                 let made = match shared_gpu {
-                    Some(g) => {
-                        T1Maker::with_shared(g, plane.expect).or_else(|_| T1Maker::new(plane.expect))
-                    }
+                    Some(g) => T1Maker::with_shared(g, plane.expect)
+                        .or_else(|_| T1Maker::new(plane.expect)),
                     None => T1Maker::new(plane.expect),
                 };
                 match made {
@@ -1413,9 +1551,11 @@ impl Gpu {
                 }
             }
         };
-        let mut synth = Synth::new(plane.synthesis, maker);
+        let mut synth = Synth::new(initial_synth, maker);
         while !plane.stop.load(Ordering::Acquire) {
             pump(queue, state, fd)?;
+            apply_output_refresh(state, plane);
+            synth.set_mode(plane.synthesis());
             let size = *lock(&plane.size);
             if let Some((lw, lh, scale)) = size
                 && (self.chain.is_none() || current != size)
@@ -1477,6 +1617,9 @@ impl Gpu {
                     redraw = false;
                     if matches!(out, Out::Made) {
                         plane.made.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if has_picture {
+                        plane.note_shown();
                     }
                     if has_picture && plane.presented.fetch_add(1, Ordering::Release) == 0 {
                         let ext = self.chain.as_ref().map(|c| c.extent).unwrap_or_default();
@@ -1575,12 +1718,20 @@ impl Gpu {
             if let (Some(f), Some(p)) = (cpu_frame, self.planes.as_mut()) {
                 let mut offset = 0usize;
                 for src in [&f.y, &f.u, &f.v] {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), p.staging.mapped.add(offset), src.len());
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        p.staging.mapped.add(offset),
+                        src.len(),
+                    );
                     offset += src.len();
                 }
                 p.full_range = f.full_range;
                 p.matrix = f.matrix;
-                let to_dst: Vec<_> = p.tex.iter().map(|t| to_transfer(t.image, p.filled)).collect();
+                let to_dst: Vec<_> = p
+                    .tex
+                    .iter()
+                    .map(|t| to_transfer(t.image, p.filled))
+                    .collect();
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::FRAGMENT_SHADER,
@@ -1601,7 +1752,11 @@ impl Gpu {
                                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                                 .layer_count(1),
                         )
-                        .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        });
                     d.cmd_copy_buffer_to_image(
                         cmd,
                         p.staging.buffer,
@@ -1641,7 +1796,11 @@ impl Gpu {
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
                             .layer_count(1),
                     )
-                    .image_extent(vk::Extent3D { width: w, height: hh, depth: 1 });
+                    .image_extent(vk::Extent3D {
+                        width: w,
+                        height: hh,
+                        depth: 1,
+                    });
                 d.cmd_copy_buffer_to_image(
                     cmd,
                     h.staging.buffer,
@@ -1664,7 +1823,9 @@ impl Gpu {
 
             let ext = chain.extent;
             let clear = [vk::ClearValue {
-                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
             }];
             d.cmd_begin_render_pass(
                 cmd,
@@ -1711,7 +1872,13 @@ impl Gpu {
                 );
                 let m = yuv_to_rgb(g.matrix, g.full_range);
                 let bytes: Vec<u8> = m.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                d.cmd_push_constants(cmd, self.nv12_layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                d.cmd_push_constants(
+                    cmd,
+                    self.nv12_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &bytes,
+                );
                 d.cmd_draw(cmd, 3, 1, 0, 0);
                 self.last_draw_used_t1 = true;
             } else if let Some(p) = self.planes.as_ref().filter(|p| p.filled) {
@@ -1785,7 +1952,13 @@ impl Gpu {
                 );
                 let used = [w as f32 / h.cap.0 as f32, hh as f32 / h.cap.1 as f32];
                 let bytes: Vec<u8> = used.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                d.cmd_push_constants(cmd, self.hud_layout, vk::ShaderStageFlags::FRAGMENT, 0, &bytes);
+                d.cmd_push_constants(
+                    cmd,
+                    self.hud_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &bytes,
+                );
                 d.cmd_draw(cmd, 3, 1, 0, 0);
             }
             d.cmd_end_render_pass(cmd);
@@ -1977,7 +2150,10 @@ mod tests {
                 let mut order: Vec<(Instant, u64)> = (0..count)
                     .filter(|s| !lost.contains(s))
                     .map(|s| {
-                        let extra = late.iter().find(|l| l.0 == s).map_or(Duration::ZERO, |l| l.1);
+                        let extra = late
+                            .iter()
+                            .find(|l| l.0 == s)
+                            .map_or(Duration::ZERO, |l| l.1);
                         (start + period * s as u32 + extra, s)
                     })
                     .collect();
@@ -2021,11 +2197,20 @@ mod tests {
     #[test]
     fn lost_and_late_pictures_are_predicted_in_their_turn() {
         let period = Duration::from_secs(1) / 60;
-        let shown = present(60, Synthesis::Conceal, 90, &[40, 41], &[(70, Duration::from_millis(30))]);
+        let shown = present(
+            60,
+            Synthesis::Conceal,
+            90,
+            &[40, 41],
+            &[(70, Duration::from_millis(30))],
+        );
         // In order, each position once, but a prediction may be replaced
         // by its picture coming late.
         for w in shown.windows(2) {
-            assert!(w[1].1 > w[0].1 || (w[1].1 == w[0].1 && !w[1].2), "{shown:?}");
+            assert!(
+                w[1].1 > w[0].1 || (w[1].1 == w[0].1 && !w[1].2),
+                "{shown:?}"
+            );
         }
         let made = made(&shown);
         for p in [80, 82, 140] {
@@ -2036,7 +2221,10 @@ mod tests {
         let around: Vec<_> = shown.iter().filter(|s| (78..=84).contains(&s.1)).collect();
         for w in around.windows(2) {
             let gap = w[1].0 - w[0].0;
-            assert!(gap < period + Duration::from_millis(8), "{gap:?} in {around:?}");
+            assert!(
+                gap < period + Duration::from_millis(8),
+                "{gap:?} in {around:?}"
+            );
         }
     }
 
@@ -2050,13 +2238,19 @@ mod tests {
         for p in 1..(39 * 2) {
             assert!(positions.contains(&p), "{p} missing from {positions:?}");
         }
-        assert!(made.contains(&39) && made.contains(&40) && made.contains(&41), "{made:?}");
+        assert!(
+            made.contains(&39) && made.contains(&40) && made.contains(&41),
+            "{made:?}"
+        );
         // Evenly, half a period apart, give or take what making takes.
         let half = Duration::from_secs(1) / 60;
         let mut gaps: Vec<Duration> = shown[4..].windows(2).map(|w| w[1].0 - w[0].0).collect();
         gaps.sort();
         let median = gaps[gaps.len() / 2];
-        assert!(median.abs_diff(half) < Duration::from_millis(3), "{median:?}: {gaps:?}");
+        assert!(
+            median.abs_diff(half) < Duration::from_millis(3),
+            "{median:?}: {gaps:?}"
+        );
     }
 
     #[test]
@@ -2078,7 +2272,11 @@ mod tests {
         for &(t, p, made) in &shown {
             if !made {
                 let due = t0 + period * ((p - p0) / 2) as u32;
-                assert!(t.saturating_duration_since(due) < Duration::from_millis(6), "{p}: {:?}", t - due);
+                assert!(
+                    t.saturating_duration_since(due) < Duration::from_millis(6),
+                    "{p}: {:?}",
+                    t - due
+                );
             }
         }
     }

@@ -1,0 +1,310 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Packages on a version tag (v0.1.0, v0.2.0-rc.1), for x86_64 and aarch64:
+#
+#   Arch Linux / Arch Linux ARM  tether-ps5, tether-ps5-gateway (.pkg.tar.zst / .xz)
+#   Debian 13 / Ubuntu 25.04+    tether-ps5 (.deb)
+#   Debian 12+ / Raspberry Pi OS tether-ps5-gateway (.deb), and a plain
+#                                tarball of the gateway for anything else
+#   Fedora (with RPM Fusion)     tether-ps5, tether-ps5-gateway (.rpm)
+#
+# Everything builds from one source tarball (packaging/source-tarball.sh),
+# which the release carries too. Run it by hand (Actions → Release → Run
+# workflow) to build the packages as artifacts without releasing.
+#
+# Publishing the PKGBUILD to the AUR is optional: set the repository
+# variable AUR_PUBLISH to true and the secret AUR_SSH_KEY to a key the AUR
+# account has, and create the tether-ps5 package there once.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build, without the v (nothing is released)
+        required: true
+        default: 0.0.0-test
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # cargo-generate-rpm packs binaries as they are (makepkg and cargo-deb strip).
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          TAG: ${{ github.ref_name }}
+          INPUT: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then v=${TAG#v}; else v=$INPUT; fi
+          case $v in
+            ''|*[!0-9A-Za-z.-]*) echo "bad version: '$v'"; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Submodules (only what the build uses)
+        run: |
+          git submodule update --init third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init \
+              third-party/nanopb third-party/jerasure third-party/gf-complete
+      - run: packaging/source-tarball.sh "${{ steps.version.outputs.version }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: dist/*.tar.gz
+
+  arch:
+    name: Arch Linux (${{ matrix.arch }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04, image: 'archlinux:base-devel' }
+          # No official image: import Arch Linux ARM's root file system.
+          - { arch: aarch64, runner: ubuntu-24.04-arm, image: alarm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: dist
+      - if: matrix.image == 'alarm'
+        run: |
+          curl -fsSL https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz \
+              | docker import - alarm
+      - uses: actions/cache@v4
+        with:
+          path: .cache/cargo
+          key: arch-cargo-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'client/Cargo.lock') }}
+          restore-keys: arch-cargo-${{ matrix.arch }}-
+      - name: makepkg
+        run: |
+          mkdir -p .cache/cargo
+          docker run --rm -v "$PWD:/work" -w /work \
+              -v "$PWD/.cache/cargo:/cargo" -e CARGO_HOME=/cargo \
+              "${{ matrix.image }}" \
+              packaging/arch/build-in-container.sh "$VERSION" \
+              "dist/tether-ps5-$VERSION.tar.gz" out
+          sudo chown -R "$(id -u):$(id -g)" .cache/cargo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-${{ matrix.arch }}
+          path: |
+            out/*.pkg.tar.*
+            out/PKGBUILD
+            out/.SRCINFO
+          include-hidden-files: true
+
+  deb-client:
+    name: Debian client (${{ matrix.arch }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # SDL3 and FFmpeg 7 first come with Debian 13.
+    container: debian:trixie
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git \
+              build-essential clang libclang-dev pkg-config dpkg-dev glslc \
+              libssl-dev libopus-dev libavcodec-dev libavutil-dev libsdl3-dev \
+              libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwayland-dev \
+              libfontconfig-dev libfreetype-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - run: tar -xzf "tether-ps5-$VERSION.tar.gz"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: Build
+        working-directory: tether-ps5-${{ env.VERSION }}
+        run: TETHER_VERSION="$VERSION" cargo build --locked --release --manifest-path client/Cargo.toml
+      - name: cargo deb
+        working-directory: tether-ps5-${{ env.VERSION }}/client
+        # Debian sorts 0.2.0~rc.1 before 0.2.0.
+        run: cargo deb --no-build --deb-version "$(echo "$VERSION" | tr - '~')" -o ../../out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-client-${{ matrix.arch }}
+          path: out/*.deb
+
+  gateway:
+    name: Gateway .deb and tarball (${{ matrix.arch }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # The oldest Debian still common on a Raspberry Pi, so the package and
+    # the binary run there and on everything newer.
+    container: debian:bookworm
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git \
+              build-essential clang libclang-dev pkg-config dpkg-dev \
+              libssl-dev libopus-dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - run: tar -xzf "tether-ps5-$VERSION.tar.gz"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+      - name: Build
+        working-directory: tether-ps5-${{ env.VERSION }}
+        run: |
+          cargo build --locked --release -p ps-gateway
+          packaging/gateway-unit.sh
+      - name: cargo deb
+        working-directory: tether-ps5-${{ env.VERSION }}
+        run: cargo deb -p ps-gateway --no-build --deb-version "$(echo "$VERSION" | tr - '~')" -o ../out/
+      - name: Tarball
+        working-directory: tether-ps5-${{ env.VERSION }}
+        run: |
+          name=tether-ps5-gateway-$VERSION-linux-${{ matrix.arch }}
+          mkdir -p "../stage/$name"
+          cp target/release/ps-gateway packaging/out/ps-gateway.service \
+              deploy/ps-gateway.conf docs/gateway.md LICENSE "../stage/$name/"
+          tar -C ../stage -czf "../out/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-${{ matrix.arch }}
+          path: |
+            out/*.deb
+            out/*.tar.gz
+
+  rpm:
+    name: Fedora (${{ matrix.arch }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: fedora:latest
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - name: Build dependencies
+        # FFmpeg from RPM Fusion: Fedora's own leaves out the HEVC decoder.
+        run: |
+          dnf install -y \
+              "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+          dnf install -y --allowerasing git tar gzip gcc clang clang-devel \
+              pkgconf-pkg-config rpm-build glslc openssl-devel opus-devel \
+              ffmpeg-devel SDL3-devel libxkbcommon-devel libxkbcommon-x11-devel \
+              libxcb-devel wayland-devel fontconfig-devel freetype-devel
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      - run: tar -xzf "tether-ps5-$VERSION.tar.gz"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate-rpm
+      - name: Build
+        working-directory: tether-ps5-${{ env.VERSION }}
+        run: |
+          cargo build --locked --release -p ps-gateway
+          TETHER_VERSION="$VERSION" cargo build --locked --release --manifest-path client/Cargo.toml
+          packaging/gateway-unit.sh
+      - name: cargo generate-rpm
+        working-directory: tether-ps5-${{ env.VERSION }}
+        # RPM sorts 0.2.0~rc.1 before 0.2.0.
+        run: |
+          v=$(echo "$VERSION" | tr - '~')
+          cargo generate-rpm -p gateway -s "version = \"$v\"" -o ../out/
+          cargo generate-rpm -p client --target-dir target -s "version = \"$v\"" -o ../out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm-${{ matrix.arch }}
+          path: out/*.rpm
+
+  release:
+    name: GitHub release
+    if: github.event_name == 'push'
+    needs: [source, arch, deb-client, gateway, rpm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz *.pkg.tar.* *.deb *.rpm > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.pkg.tar.*
+            dist/*.deb
+            dist/*.rpm
+            dist/PKGBUILD
+            dist/SHA256SUMS
+
+  aur:
+    name: Publish to the AUR
+    if: github.event_name == 'push' && vars.AUR_PUBLISH == 'true'
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-x86_64
+          path: arch
+      - name: Push PKGBUILD and .SRCINFO
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_KEY" > ~/.ssh/aur && chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/tether-ps5.git aur
+          cp arch/PKGBUILD arch/.SRCINFO aur/
+          cd aur
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          git diff --cached --quiet || git commit -m "Update to $TAG"
+          git push origin HEAD:master

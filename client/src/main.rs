@@ -24,9 +24,12 @@ use gpui::{
 };
 use gpui_component::Root;
 
-/// A placeholder until the project has a name.
-pub const APP_NAME: &str = "[应用名]";
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The app's name where space is short (sidebar, gateway page).
+pub const APP_NAME: &str = "Tether";
+/// The full name: title bar, 关于, diagnostic bundles. "for PS5" says what
+/// it's for without making Sony's mark part of the name.
+pub const APP_FULL_NAME: &str = "Tether for PS5";
+pub const VERSION: &str = env!("CLIENT_VERSION");
 pub const COMMIT: &str = env!("CLIENT_GIT_COMMIT");
 pub const COMMIT_DATE: &str = env!("CLIENT_GIT_DATE");
 
@@ -61,13 +64,13 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
+                    title: Some(APP_FULL_NAME.into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(900.), px(600.))),
                 window_decorations: Some(WindowDecorations::Server),
-                app_id: Some("ps-streaming-client".into()),
+                app_id: Some("tether".into()),
                 ..Default::default()
             };
             cx.open_window(options, move |window, cx| {

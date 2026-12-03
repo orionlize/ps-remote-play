@@ -163,7 +163,11 @@ impl DelayEstimator {
         self.acc_ms += d;
         self.smoothed_ms = SMOOTHING * self.smoothed_ms + (1.0 - SMOOTHING) * self.acc_ms;
         let first = *self.first_arrival.get_or_insert(cur.last_arrival);
-        let x = cur.last_arrival.saturating_duration_since(first).as_secs_f64() * 1000.0;
+        let x = cur
+            .last_arrival
+            .saturating_duration_since(first)
+            .as_secs_f64()
+            * 1000.0;
         self.history.push_back((x, self.smoothed_ms));
         if self.history.len() > WINDOW {
             self.history.pop_front();
@@ -207,9 +211,9 @@ impl DelayEstimator {
         let abs = modified.abs();
         if abs <= self.threshold + 15.0 {
             let k = if abs < self.threshold { 0.039 } else { 0.0087 };
-            let dt = self
-                .last_threshold
-                .map_or(0.0, |at| (now.saturating_duration_since(at).as_secs_f64() * 1000.0).min(100.0));
+            let dt = self.last_threshold.map_or(0.0, |at| {
+                (now.saturating_duration_since(at).as_secs_f64() * 1000.0).min(100.0)
+            });
             self.threshold = (self.threshold + k * (abs - self.threshold) * dt).clamp(6.0, 600.0);
         }
         self.last_threshold = Some(now);
@@ -246,10 +250,9 @@ impl DelayEstimator {
         self.last_change = Some(now);
         let next = match self.state {
             DelayState::Overuse => {
-                if self
-                    .last_decrease
-                    .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(200))
-                {
+                if self.last_decrease.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(200)
+                }) {
                     self.last_decrease = Some(now);
                     (0.85 * incoming).min(est)
                 } else {

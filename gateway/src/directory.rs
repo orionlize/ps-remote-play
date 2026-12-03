@@ -56,10 +56,13 @@ impl Directory {
             let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
             for h in hosts {
                 if let Some(mac) = h.id.as_deref().and_then(|id| store::normalize_mac(id).ok()) {
-                    seen.insert(mac, Seen {
-                        host: h.clone(),
-                        at: now,
-                    });
+                    seen.insert(
+                        mac,
+                        Seen {
+                            host: h.clone(),
+                            at: now,
+                        },
+                    );
                 }
             }
         };
@@ -81,9 +84,11 @@ impl Directory {
             let log = log.clone();
             std::thread::Builder::new()
                 .name("unicast discovery".into())
-                .spawn(move || loop {
-                    std::thread::sleep(UNICAST_EVERY);
-                    ask_quiet_consoles(&store, &seen, &log, record);
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(UNICAST_EVERY);
+                        ask_quiet_consoles(&store, &seen, &log, record);
+                    }
                 })
                 .context("starting unicast discovery")?;
         }
@@ -111,7 +116,10 @@ impl Directory {
 
     /// Whether discovery is running at all.
     pub fn discovering(&self) -> bool {
-        self._discovery.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        self._discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// When any console last answered discovery.

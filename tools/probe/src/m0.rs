@@ -22,7 +22,9 @@ use anyhow::{Context, Result, bail};
 use chiaki::Log;
 use chiaki::bitstream::{Bitstream, SliceType};
 use chiaki::controller::{Button, ControllerState};
-use chiaki::session::{Codec, Event, Handler, QuitReason, Session, SessionConfig, VideoProfile, VideoSample};
+use chiaki::session::{
+    Codec, Event, Handler, QuitReason, Session, SessionConfig, VideoProfile, VideoSample,
+};
 use chiaki::testhooks;
 use gwproto::annexb;
 
@@ -75,7 +77,11 @@ pub struct CutArgs {
     #[command(flatten)]
     common: Common,
     /// Cut lengths in seconds, tried in turn until one ends the session.
-    #[arg(long, value_delimiter = ',', default_value = "2,5,10,15,20,25,30,40,60")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "2,5,10,15,20,25,30,40,60"
+    )]
     seconds: Vec<f64>,
 }
 
@@ -100,7 +106,11 @@ pub struct CongestionArgs {
     common: Common,
     /// Reported loss per phase, as a share; each phase lasts --phase seconds
     /// (the last one, back at the real figures, a bit longer).
-    #[arg(long, value_delimiter = ',', default_value = "0,0.02,0.05,0.1,0.2,0.4,0")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "0,0.02,0.05,0.1,0.2,0.4,0"
+    )]
     loss: Vec<f64>,
     #[arg(long, default_value_t = 15.0)]
     phase: f64,
@@ -194,7 +204,11 @@ pub mod capture {
 
 enum Msg {
     Event(Event),
-    Video { at: Instant, data: Vec<u8>, index: u16 },
+    Video {
+        at: Instant,
+        data: Vec<u8>,
+        index: u16,
+    },
 }
 
 struct Forward(Sender<Msg>);
@@ -274,11 +288,12 @@ impl Lab {
         std::fs::create_dir_all(&c.out_dir)?;
         let dump_path = c.out_dir.join(format!("{name}.h265"));
         let dump = BufWriter::new(
-            File::create(&dump_path).with_context(|| format!("creating {}", dump_path.display()))?,
+            File::create(&dump_path)
+                .with_context(|| format!("creating {}", dump_path.display()))?,
         );
         let (tx, rx) = mpsc::channel();
-        let mut session =
-            Session::new(&config, log.clone(), Box::new(Forward(tx))).context("setting up the session")?;
+        let mut session = Session::new(&config, log.clone(), Box::new(Forward(tx)))
+            .context("setting up the session")?;
         println!(
             "connecting to {} ({}): {}x{}@{} HEVC {} kbit/s",
             target.addr,
@@ -320,16 +335,22 @@ impl Lab {
             };
             match msg {
                 Msg::Event(Event::Connected) => connected = Some(Instant::now()),
-                Msg::Event(Event::LoginPinRequest { pin_incorrect }) => match (&pin, pin_incorrect) {
+                Msg::Event(Event::LoginPinRequest { pin_incorrect }) => match (&pin, pin_incorrect)
+                {
                     (Some(p), false) => lab.session.set_login_pin(p)?,
-                    (Some(_), true) => bail!("the console turned down the remembered login passcode"),
+                    (Some(_), true) => {
+                        bail!("the console turned down the remembered login passcode")
+                    }
                     (None, _) => bail!(
                         "the console asks for its user's login passcode; connect once with the \
                          client and let it remember the passcode"
                     ),
                 },
                 Msg::Event(Event::Quit { reason, message }) => {
-                    bail!("the session ended before the picture came: {reason} {}", message.unwrap_or_default())
+                    bail!(
+                        "the session ended before the picture came: {reason} {}",
+                        message.unwrap_or_default()
+                    )
                 }
                 other => lab.take(other),
             }
@@ -517,7 +538,10 @@ impl Closed {
             Some((at, reason, message)) => println!(
                 "the console ended the session at {:.1} s: {reason}{}",
                 self.ms(*at) / 1e3,
-                message.as_ref().map(|m| format!(" ({m})")).unwrap_or_default()
+                message
+                    .as_ref()
+                    .map(|m| format!(" ({m})"))
+                    .unwrap_or_default()
             ),
             None => println!("the session lasted until we ended it"),
         }
@@ -531,7 +555,15 @@ fn scene_scores(dump: &Path) -> Result<Vec<f64>> {
         meta.display()
     );
     let status = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "hevc", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "hevc",
+            "-i",
+        ])
         .arg(dump)
         .args(["-vf", &filter, "-f", "null", "-"])
         .status()
@@ -569,7 +601,11 @@ fn threshold(quiet: impl Iterator<Item = f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     // The 95th percentile, not the top: the home screen animates now and
     // then on its own, and one such frame must not hide every press.
-    let top = v.get(v.len() * 95 / 100).or(v.last()).copied().unwrap_or(0.0);
+    let top = v
+        .get(v.len() * 95 / 100)
+        .or(v.last())
+        .copied()
+        .unwrap_or(0.0);
     // Half a percent of the picture at least: an encoder settling after a
     // change leaves a few tenths behind.
     (top * 2.0).max(0.5)
@@ -638,7 +674,11 @@ fn latency(a: LatencyArgs) -> Result<()> {
     lab.wait(Duration::from_secs(3));
     let mut presses = Vec::new();
     for i in 0..a.presses {
-        let b = if i % 2 == 0 { Button::DpadRight } else { Button::DpadLeft };
+        let b = if i % 2 == 0 {
+            Button::DpadRight
+        } else {
+            Button::DpadLeft
+        };
         let at = lab.press(b, true);
         lab.wait(Duration::from_millis(80));
         lab.press(b, false);
@@ -663,7 +703,11 @@ fn latency(a: LatencyArgs) -> Result<()> {
             Some((f, s)) => {
                 let d = ms(f.at - p);
                 lat.push(d);
-                println!("press {:>2}: first changed frame {:>6.1} ms after (score {s:.1})", i + 1, d);
+                println!(
+                    "press {:>2}: first changed frame {:>6.1} ms after (score {s:.1})",
+                    i + 1,
+                    d
+                );
             }
             None => println!("press {:>2}: no change seen", i + 1),
         }
@@ -744,8 +788,14 @@ fn hold(c: Common) -> Result<()> {
     let thr = threshold(trials.iter().flat_map(|&(_, p)| {
         window(&closed.frames, &scores, p - Duration::from_millis(900), p).map(|(_, s)| s)
     }));
-    println!("\nthreshold {thr:.2}; each window is {} s from the press", watch.as_secs_f64());
-    println!("{:<30} {:>7} {:>8} {:>7} {:>12}", "trial", "frames", "changed", "bursts", "last change");
+    println!(
+        "\nthreshold {thr:.2}; each window is {} s from the press",
+        watch.as_secs_f64()
+    );
+    println!(
+        "{:<30} {:>7} {:>8} {:>7} {:>12}",
+        "trial", "frames", "changed", "bursts", "last change"
+    );
     for &(name, at) in &trials {
         let m = motion(&closed.frames, &scores, at, at + watch, thr);
         println!(
@@ -753,15 +803,24 @@ fn hold(c: Common) -> Result<()> {
             m.frames,
             m.changed,
             m.bursts,
-            m.last_change.map_or("-".into(), |d| format!("{:.0} ms", ms(d)))
+            m.last_change
+                .map_or("-".into(), |d| format!("{:.0} ms", ms(d)))
         );
         let onsets: Vec<String> = m.onsets.iter().map(|&d| format!("{:.0}", ms(d))).collect();
-        println!("    bursts began at (ms from the press): {}", onsets.join(" "));
+        println!(
+            "    bursts began at (ms from the press): {}",
+            onsets.join(" ")
+        );
     }
     let presses: Vec<Instant> = trials.iter().map(|&(_, p)| p).collect();
     for (cut, back) in cut_at {
         let during = window(&closed.frames, &scores, cut, back).count();
-        let press = presses.iter().rev().find(|&&p| p <= cut).copied().unwrap_or(cut);
+        let press = presses
+            .iter()
+            .rev()
+            .find(|&&p| p <= cut)
+            .copied()
+            .unwrap_or(cut);
         println!(
             "uplink cut from {:.0} to {:.0} ms after the press: {during} frames came in meanwhile",
             ms(cut - press),
@@ -818,7 +877,10 @@ fn cut(a: CutArgs) -> Result<()> {
             "cut {:>5.1} s: {:>5} frames during it{}; {}{}",
             c.len.as_secs_f64(),
             during.len(),
-            last.map_or(String::new(), |d| format!(" (last {:.1} s in)", d.as_secs_f64())),
+            last.map_or(String::new(), |d| format!(
+                " (last {:.1} s in)",
+                d.as_secs_f64()
+            )),
             match after {
                 Some(f) => format!("picture back {:.0} ms after", ms(f.at - c.end)),
                 None => "no picture after".into(),
@@ -842,7 +904,10 @@ fn cut(a: CutArgs) -> Result<()> {
 
 fn idle(a: IdleArgs) -> Result<()> {
     testhooks::set_afk_timeouts(a.afk, a.afk_disconnect);
-    println!("asking for afkTimeout {} and afkTimeoutDisconnect {}", a.afk, a.afk_disconnect);
+    println!(
+        "asking for afkTimeout {} and afkTimeoutDisconnect {}",
+        a.afk, a.afk_disconnect
+    );
     let mut lab = Lab::open(&a.common, "idle")?;
     let total = Duration::from_secs_f64(a.minutes * 60.0);
     let start = Instant::now();
@@ -868,7 +933,11 @@ fn idle(a: IdleArgs) -> Result<()> {
     closed.print_quit();
     let log = Arc::new(Log::new());
     let target = console::resolve(&a.common.console, &log)?;
-    if let Ok(Some(h)) = consoles::discover_one(consoles::ipv4_of(&target.addr)?, Duration::from_secs(3), &log) {
+    if let Ok(Some(h)) = consoles::discover_one(
+        consoles::ipv4_of(&target.addr)?,
+        Duration::from_secs(3),
+        &log,
+    ) {
         println!("console now: {}", console::state_name(h.state));
     }
     Ok(())
@@ -885,10 +954,18 @@ fn congestion(a: CongestionArgs) -> Result<()> {
     // The selection keeps moving, so frames are not all tiny.
     let mut right = true;
     for (i, &loss) in a.loss.iter().enumerate() {
-        let len = if i + 1 == a.loss.len() { phase + Duration::from_secs(5) } else { phase };
+        let len = if i + 1 == a.loss.len() {
+            phase + Duration::from_secs(5)
+        } else {
+            phase
+        };
         testhooks::set_fake_loss(loss);
         let start = Instant::now();
-        println!("reporting {:.0}% loss for {:.0} s", loss * 100.0, len.as_secs_f64());
+        println!(
+            "reporting {:.0}% loss for {:.0} s",
+            loss * 100.0,
+            len.as_secs_f64()
+        );
         let mut next_key = start + Duration::from_secs(2);
         let mut next_tap = start;
         let mut alive = true;
@@ -902,7 +979,11 @@ fn congestion(a: CongestionArgs) -> Result<()> {
                 next_key = now + Duration::from_secs(3);
             }
             if now >= next_tap {
-                let b = if right { Button::DpadRight } else { Button::DpadLeft };
+                let b = if right {
+                    Button::DpadRight
+                } else {
+                    Button::DpadLeft
+                };
                 right = !right;
                 lab.press(b, true);
                 lab.wait(Duration::from_millis(80));
@@ -929,7 +1010,11 @@ fn congestion(a: CongestionArgs) -> Result<()> {
     );
     for &(loss, from, to) in &phases {
         let secs = (to - from).as_secs_f64();
-        let in_phase: Vec<&Frame> = closed.frames.iter().filter(|f| f.at >= from && f.at < to).collect();
+        let in_phase: Vec<&Frame> = closed
+            .frames
+            .iter()
+            .filter(|f| f.at >= from && f.at < to)
+            .collect();
         let bytes: usize = in_phase.iter().map(|f| f.bytes).sum();
         let mut keys: Vec<f64> = in_phase
             .iter()
@@ -953,19 +1038,37 @@ fn congestion(a: CongestionArgs) -> Result<()> {
             .filter(|(at, _)| *at >= from && *at < to)
             .filter_map(|(_, q)| q.rtt)
             .collect();
-        let headers = closed.headers.iter().filter(|&&h| h >= from && h < to).count();
+        let headers = closed
+            .headers
+            .iter()
+            .filter(|&&h| h >= from && h < to)
+            .count();
         println!(
             "{:>5.0}% {:>9.2} {:>12} {:>10.0} {:>10} {:>9} {:>8}",
             loss * 100.0,
             bytes as f64 * 8.0 / secs / 1e6,
-            if keys.is_empty() { "-".into() } else { format!("{:.0} ({})", median(&mut keys), keys.len()) },
+            if keys.is_empty() {
+                "-".into()
+            } else {
+                format!("{:.0} ({})", median(&mut keys), keys.len())
+            },
             median(&mut ps),
-            if targets.is_empty() { "-".into() } else { format!("{:.0}", median(&mut targets)) },
-            if rtts.is_empty() { "-".into() } else { format!("{:.4}", median(&mut rtts)) },
+            if targets.is_empty() {
+                "-".into()
+            } else {
+                format!("{:.0}", median(&mut targets))
+            },
+            if rtts.is_empty() {
+                "-".into()
+            } else {
+                format!("{:.4}", median(&mut rtts))
+            },
             headers
         );
     }
-    println!("\nthe console's connection-quality reports (target_bitrate etc.), first and last per phase:");
+    println!(
+        "\nthe console's connection-quality reports (target_bitrate etc.), first and last per phase:"
+    );
     for &(loss, from, to) in &phases {
         let q: Vec<&(Instant, String)> = closed
             .log
@@ -1002,7 +1105,9 @@ impl Quality {
         let rest = line.split_once("connection quality:")?.1;
         let mut q = Quality::default();
         for part in rest.split(',') {
-            let Some((k, v)) = part.trim().split_once('=') else { continue };
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
             match k {
                 "target_bitrate" => q.target_bitrate = v.parse().ok(),
                 "upstream_bitrate" => q.upstream_bitrate = v.parse().ok(),
@@ -1026,13 +1131,19 @@ fn corrupt(a: CorruptArgs) -> Result<()> {
     let mut right = true;
     for _ in 0..a.reports {
         // Some motion first, so the frames around the report carry change.
-        let b = if right { Button::DpadRight } else { Button::DpadLeft };
+        let b = if right {
+            Button::DpadRight
+        } else {
+            Button::DpadLeft
+        };
         right = !right;
         lab.press(b, true);
         lab.wait(Duration::from_millis(80));
         lab.press(b, false);
         lab.wait(Duration::from_millis(150));
-        let Some(k) = lab.frames.last().map(|f| f.index) else { continue };
+        let Some(k) = lab.frames.last().map(|f| f.index) else {
+            continue;
+        };
         let at = Instant::now();
         if let Err(e) = lab.session.report_lost_frames(k, k) {
             log::warn!("reporting frame {k}: {e}");
@@ -1054,7 +1165,11 @@ fn corrupt(a: CorruptArgs) -> Result<()> {
     }
     let closed = lab.close()?;
     let frames = &closed.frames;
-    let mut ps: Vec<f64> = frames.iter().filter(|f| f.kind == Kind::Inter).map(|f| f.bytes as f64).collect();
+    let mut ps: Vec<f64> = frames
+        .iter()
+        .filter(|f| f.kind == Kind::Inter)
+        .map(|f| f.bytes as f64)
+        .collect();
     let p_median = median(&mut ps);
     let with_ref = frames.iter().filter(|f| f.reference.is_some()).count();
     let older = frames
@@ -1075,10 +1190,13 @@ fn corrupt(a: CorruptArgs) -> Result<()> {
     for &(k, at) in &reports {
         // Frames after the report; the answer is the first that no longer
         // leans on k: a keyframe, or a P-frame predicting from before k.
-        let after: Vec<&Frame> = frames.iter().filter(|f| f.at > at && before(k, f.index)).collect();
-        let answer = after.iter().position(|f| {
-            f.kind == Kind::Key || f.reference.is_some_and(|r| before(r, k))
-        });
+        let after: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| f.at > at && before(k, f.index))
+            .collect();
+        let answer = after
+            .iter()
+            .position(|f| f.kind == Kind::Key || f.reference.is_some_and(|r| before(r, k)));
         let mut line = String::new();
         write!(line, "frame {k:>5}: ")?;
         match answer {
@@ -1088,7 +1206,13 @@ fn corrupt(a: CorruptArgs) -> Result<()> {
                 delays.push(d);
                 if f.kind == Kind::Key {
                     keyframe_answers += 1;
-                    write!(line, "keyframe {} after {d:.1} ms ({} frames later), {} B", f.index, i + 1, f.bytes)?;
+                    write!(
+                        line,
+                        "keyframe {} after {d:.1} ms ({} frames later), {} B",
+                        f.index,
+                        i + 1,
+                        f.bytes
+                    )?;
                 } else {
                     let back = k.wrapping_sub(f.reference.unwrap_or(k));
                     write!(
@@ -1119,7 +1243,12 @@ fn corrupt(a: CorruptArgs) -> Result<()> {
         match frames.iter().find(|f| f.at > at && f.kind == Kind::Key) {
             Some(f) => {
                 kd.push(ms(f.at - at));
-                println!("  after {:.1} ms, {} KiB ({:.0}× a median P-frame)", ms(f.at - at), f.bytes / 1024, f.bytes as f64 / p_median);
+                println!(
+                    "  after {:.1} ms, {} KiB ({:.0}× a median P-frame)",
+                    ms(f.at - at),
+                    f.bytes / 1024,
+                    f.bytes as f64 / p_median
+                );
             }
             None => println!("  none"),
         }
@@ -1174,7 +1303,10 @@ mod tests {
         let m = motion(&frames, &scores, t, t + Duration::from_secs(1), 1.0);
         assert_eq!((m.frames, m.changed, m.bursts), (10, 3, 2));
         assert_eq!(m.last_change, Some(Duration::from_millis(80)));
-        assert_eq!(m.onsets, [Duration::from_millis(16), Duration::from_millis(80)]);
+        assert_eq!(
+            m.onsets,
+            [Duration::from_millis(16), Duration::from_millis(80)]
+        );
         let quiet = (0..40).map(|i| if i == 7 { 9.0 } else { 0.3 + i as f64 / 1000.0 });
         assert!((threshold(quiet) - 0.678).abs() < 1e-9);
         assert_eq!(threshold([0.01].into_iter()), 0.5);

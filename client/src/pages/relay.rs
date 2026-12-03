@@ -5,7 +5,9 @@
 //! and from the gateway page. The same guide, longer, is docs/gateway.md
 //! "Peer Relay（国内云服务器）". No artboard yet.
 
-use gpui::{AnyElement, Context, ElementId, FontWeight, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, ElementId, FontWeight, ParentElement, Styled, Window, div, prelude::*, px,
+};
 use gpui_component::{IconName, h_flex, v_flex};
 
 use crate::app::{AppView, Screen};
@@ -19,7 +21,8 @@ const INSTALL: &str = "curl -fsSL https://tailscale.com/install.sh | sh";
 const UP: &str = "sudo tailscale up --auth-key=tskey-auth-... --advertise-tags=tag:relay --hostname=relay --netfilter-mode=off --accept-dns=false";
 const ENABLE: &str = "sudo tailscale set --relay-server-port=40000";
 const UFW: &str = "sudo ufw allow 40000/udp";
-const FIREWALLD: &str = "sudo firewall-cmd --permanent --add-port=40000/udp && sudo firewall-cmd --reload";
+const FIREWALLD: &str =
+    "sudo firewall-cmd --permanent --add-port=40000/udp && sudo firewall-cmd --reload";
 const STATUS: &str = "tailscale status | grep peer-relay";
 const DISABLE: &str = "sudo tailscale set --relay-server-port=\"\"";
 
@@ -221,7 +224,12 @@ impl AppView {
                 .when(i > 0, |r| r.border_t_1().border_color(t::divider()))
                 .child(div().w(px(120.)).child(*tier))
                 .child(div().w(px(110.)).text_color(t::muted()).child(*rate))
-                .child(div().font_family(t::MONO_FONT).text_size(px(13.)).child(*hour))
+                .child(
+                    div()
+                        .font_family(t::MONO_FONT)
+                        .text_size(px(13.))
+                        .child(*hour),
+                )
         });
         let cost = Self::relay_section(
             None,
@@ -240,11 +248,18 @@ impl AppView {
         let trouble = Self::relay_section(
             None,
             "排查",
-            v_flex().gap(px(12.)).children(TROUBLE.iter().map(|(what, check)| {
-                v_flex()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(*what))
-                    .child(div().text_size(px(13.)).text_color(t::muted()).child(*check))
-            })),
+            v_flex()
+                .gap(px(12.))
+                .children(TROUBLE.iter().map(|(what, check)| {
+                    v_flex()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(*what))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(t::muted())
+                                .child(*check),
+                        )
+                })),
         );
 
         let footer = v_flex()
@@ -281,7 +296,11 @@ impl AppView {
             Some(n) => ui::step_title(n, title.to_owned()),
             None => ui::section_title(title.to_owned()),
         };
-        ui::card().gap(px(12.)).p(px(20.)).child(title).child(content)
+        ui::card()
+            .gap(px(12.))
+            .p(px(20.))
+            .child(title)
+            .child(content)
     }
 
     fn relay_command(&self, id: &'static str, command: &str, cx: &mut Context<Self>) -> gpui::Div {
@@ -309,9 +328,10 @@ impl AppView {
                     .border_1()
                     .border_color(t::field_line())
                     .overflow_hidden()
-                    .children(code.lines().map(|line| {
-                        ui::mono(line.to_owned()).whitespace_nowrap()
-                    })),
+                    .children(
+                        code.lines()
+                            .map(|line| ui::mono(line.to_owned()).whitespace_nowrap()),
+                    ),
             )
             .child(
                 ui::icon_button(ElementId::from(id), IconName::Copy, "复制")

@@ -8,7 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*,
+    px,
+};
 use gpui_component::{IconName, h_flex, v_flex};
 
 use crate::app::AppView;
@@ -28,7 +31,11 @@ impl AppView {
                     format!("{minutes} 分钟前")
                 };
                 let count = |state| env.checks.iter().filter(|c| c.state == state).count();
-                let (ok, warn, info) = (count(CheckState::Ok), count(CheckState::Warn), count(CheckState::Info));
+                let (ok, warn, info) = (
+                    count(CheckState::Ok),
+                    count(CheckState::Warn),
+                    count(CheckState::Info),
+                );
                 let mut parts = vec![if warn + info == 0 {
                     format!("{ok} 项都正常")
                 } else {
@@ -59,7 +66,11 @@ impl AppView {
                 .child(
                     ui::secondary_button(
                         "recheck",
-                        if rechecking { "正在检查…" } else { "重新检查" },
+                        if rechecking {
+                            "正在检查…"
+                        } else {
+                            "重新检查"
+                        },
                     )
                     .icon(IconName::RefreshCw)
                     .loading(rechecking)
@@ -148,7 +159,12 @@ impl AppView {
                             .flex_wrap()
                             .items_start()
                             .gap_x(px(16.))
-                            .child(div().w(px(140.)).font_weight(FontWeight::MEDIUM).child(c.name))
+                            .child(
+                                div()
+                                    .w(px(140.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(c.name),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -193,7 +209,7 @@ impl AppView {
                         "已脱敏，不包含",
                         &[
                             "PSN 账号 ID 和 Remote Play 密钥",
-                            "IP 地址、Tailscale 设备名和账号",
+                            "IP 地址、设备名和账号",
                             "画面和声音",
                         ],
                     )),
@@ -208,11 +224,10 @@ impl AppView {
                         .flex_wrap()
                         .child("已保存 ")
                         .child(ui::mono(tilde(&path)))
-                        .child(
-                            div()
-                                .text_color(t::muted())
-                                .child(format!("（{}）· 现在只含版本、系统信息、检查结果和设置", size(*bytes))),
-                        ),
+                        .child(div().text_color(t::muted()).child(format!(
+                            "（{}）· 现在只含版本、系统信息、检查结果和设置",
+                            size(*bytes)
+                        ))),
                     Some(
                         ui::secondary_button("reveal", "打开所在文件夹")
                             .h(px(32.))
@@ -223,12 +238,7 @@ impl AppView {
                 ));
             }
             Some(Err(e)) => {
-                export = export.child(ui::banner(
-                    Tone::Error,
-                    Some("没能保存诊断包。"),
-                    e,
-                    None,
-                ));
+                export = export.child(ui::banner(Tone::Error, Some("没能保存诊断包。"), e, None));
             }
             None => {}
         }
@@ -246,9 +256,9 @@ impl AppView {
                         .h(px(40.))
                         .px(px(16.))
                         .icon(IconName::ExternalLink)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.notify(window, cx, "仓库地址还没定，定了以后这里打开 Issue 页面");
-                        })),
+                        .on_click(|_, _, cx| {
+                            cx.open_url(&format!("{}/issues/new", crate::pages::about::REPO))
+                        }),
                 ),
         );
 
@@ -268,7 +278,7 @@ impl AppView {
 
     /// The last session's report, one line and a way in.
     fn last_session(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(r) = &self.report else {
+        let Some(r) = self.reports.first() else {
             return ui::card()
                 .debug_selector(|| "last-session-empty".into())
                 .flex_row()
@@ -276,14 +286,22 @@ impl AppView {
                 .gap(px(16.))
                 .px(px(20.))
                 .py(px(16.))
-                .child(ui::icon_tile(gpui_kit_assets::IconName::Activity, 40., t::subtle()))
+                .child(ui::icon_tile(
+                    gpui_kit_assets::IconName::Activity,
+                    40.,
+                    t::subtle(),
+                ))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().font_weight(FontWeight::MEDIUM).child("还没有串流记录"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("还没有串流记录"),
+                        )
                         .child(ui::small(
-                            "串流接进客户端以后，每局结束都会在这里生成报告：延迟、卡顿和断线，以及各自的原因。",
+                            "每局串流结束后会在这里生成报告：延迟、卡顿和断线，以及各自的原因。",
                         )),
                 )
                 .into_any_element();
@@ -296,7 +314,11 @@ impl AppView {
             .gap_y(px(12.))
             .px(px(20.))
             .py(px(16.))
-            .child(ui::icon_tile(gpui_kit_assets::IconName::Activity, 40., t::muted()))
+            .child(ui::icon_tile(
+                gpui_kit_assets::IconName::Activity,
+                40.,
+                t::muted(),
+            ))
             .child(
                 v_flex()
                     .flex_1()
@@ -307,8 +329,9 @@ impl AppView {
                             .child(format!("最近一局：{}", r.headline())),
                     )
                     .child(ui::small(format!(
-                        "{} · 今天 {}–{} · 平均延迟 {} ms · 断线 {} 次",
+                        "{} · {} {}–{} · 平均延迟 {} ms · 断线 {} 次",
                         r.host,
+                        r.day(&local_date()),
                         hh_mm(r.start),
                         hh_mm(r.end()),
                         r.avg_latency(),
@@ -316,8 +339,30 @@ impl AppView {
                     ))),
             )
             .child(
-                ui::secondary_button("open-report", "查看报告")
-                    .on_click(cx.listener(|this, _, _, cx| this.go(crate::app::Screen::Report, cx))),
+                h_flex()
+                    .gap(px(8.))
+                    .when(self.reports.len() > 1, |d| {
+                        d.child(
+                            ui::secondary_button(
+                                "open-reports",
+                                format!("历史记录（{}）", self.reports.len()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go(crate::app::Screen::Reports, cx)
+                            })),
+                        )
+                    })
+                    .child(
+                        ui::secondary_button("open-report", "查看报告").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.open_report(
+                                    0,
+                                    crate::app::Screen::Main(crate::app::Page::Diagnostics),
+                                    cx,
+                                )
+                            },
+                        )),
+                    ),
             )
             .into_any_element()
     }
@@ -345,9 +390,13 @@ impl AppView {
             out.push_str(l);
             out.push('\n');
         };
-        line(&format!("{} 诊断包", crate::APP_NAME));
+        line(&format!("{} 诊断包", crate::APP_FULL_NAME));
         line(&format!("生成时间：{}", now.readable()));
-        line(&format!("版本：{} · 提交 {}", crate::VERSION, crate::COMMIT));
+        line(&format!(
+            "版本：{} · 提交 {}",
+            crate::VERSION,
+            crate::COMMIT
+        ));
         if let Some(g) = &self.gateway {
             line(&format!("网关版本：{}", g.version));
         }
@@ -357,7 +406,10 @@ impl AppView {
         line("");
         line("== 系统");
         line(&format!("发行版：{}", os_name()));
-        line(&format!("内核：{}", read_trimmed("/proc/sys/kernel/osrelease")));
+        line(&format!(
+            "内核：{}",
+            read_trimmed("/proc/sys/kernel/osrelease")
+        ));
         line(&format!("会话：{}", env_or("XDG_SESSION_TYPE")));
         line(&format!("桌面：{}", env_or("XDG_CURRENT_DESKTOP")));
         line("");
@@ -377,11 +429,18 @@ impl AppView {
         line(&format!("帧率：{} fps", s.fps));
         line(&format!(
             "持续弱网时：{}",
-            if s.on_weak == OnWeak::Auto { "自动降档" } else { "先问我" }
+            if s.on_weak == OnWeak::Auto {
+                "自动降档"
+            } else {
+                "先问我"
+            }
         ));
         line(&format!("断流判定：{} ms", s.cut_ms));
         line(&format!("断开后保持会话：{} 分钟", s.keep_minutes));
-        line(&format!("连上后全屏：{}", if s.fullscreen { "是" } else { "否" }));
+        line(&format!(
+            "连上后全屏：{}",
+            if s.fullscreen { "是" } else { "否" }
+        ));
         std::fs::write(&path, out)?;
         let bytes = std::fs::metadata(&path)?.len();
         Ok((path, bytes))
@@ -390,7 +449,9 @@ impl AppView {
 
 /// `XDG_DOWNLOAD_DIR` from user-dirs.dirs, else ~/Downloads, else home.
 fn download_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/".into());
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
@@ -456,6 +517,17 @@ fn os_name() -> String {
 pub(crate) fn local_time_of_day() -> u32 {
     let t = LocalTime::now().0;
     (t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) as u32
+}
+
+/// Today, "2026-12-02".
+pub(crate) fn local_date() -> String {
+    let t = LocalTime::now().0;
+    format!(
+        "{:04}-{:02}-{:02}",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday
+    )
 }
 
 struct LocalTime(libc::tm);

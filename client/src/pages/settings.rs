@@ -16,55 +16,72 @@ impl AppView {
     pub fn render_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.settings;
 
-        let presets = div().flex().flex_wrap().gap(px(12.)).children(Preset::ALL.map(|p| {
-            let on = s.preset == p;
-            v_flex()
-                .id(("preset", p as usize))
-                .flex_1()
-                .min_w(px(220.))
-                .gap(px(6.))
-                .p(px(16.))
-                .rounded(px(12.))
-                .border_1()
-                .cursor_pointer()
-                .when(on, |d| d.bg(t::selected()).border_color(t::accent()))
-                .when(!on, |d| {
-                    d.bg(t::card())
-                        .border_color(t::line())
-                        .hover(|s| s.border_color(t::line_strong()))
-                })
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(div().font_weight(FontWeight::BOLD).child(p.label()))
-                        .when(p == Preset::Balanced, |d| {
-                            d.child(
-                                div()
-                                    .ml_auto()
-                                    .text_size(px(12.))
-                                    .text_color(t::muted())
-                                    .child("默认"),
-                            )
-                        }),
-                )
-                .child(ui::small(p.description()))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(t::subtle())
-                        .child(p.facts()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.preset = p;
-                    cx.notify();
-                }))
-        }));
+        let customized = s.is_customized();
+        let presets = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(12.))
+            .children(Preset::ALL.map(|p| {
+                let on = s.preset == p;
+                let badge = if on && customized {
+                    Some(("已微调", t::accent_text()))
+                } else if p == Preset::Balanced {
+                    Some(("默认", t::muted()))
+                } else {
+                    None
+                };
+                v_flex()
+                    .debug_selector(move || format!("preset-{}", p as usize))
+                    .id(("preset", p as usize))
+                    .flex_1()
+                    .min_w(px(220.))
+                    .gap(px(6.))
+                    .p(px(16.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(t::selected()).border_color(t::accent()))
+                    .when(!on, |d| {
+                        d.bg(t::card())
+                            .border_color(t::line())
+                            .hover(|s| s.border_color(t::line_strong()))
+                    })
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(div().font_weight(FontWeight::BOLD).child(p.label()))
+                            .when_some(badge, |d, (tag, color)| {
+                                d.child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(12.))
+                                        .text_color(color)
+                                        .child(tag),
+                                )
+                            }),
+                    )
+                    .child(ui::small(p.description()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(t::subtle())
+                            .child(p.facts()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_preset(p, window, cx);
+                    }))
+            }));
 
         let interps = Interp::ALL.map(|m| {
             let on = s.interp == m;
-            let name = if m == Interp::Auto { "自动（推荐）" } else { m.label() };
+            let name = if m == Interp::Auto {
+                "自动（推荐）"
+            } else {
+                m.label()
+            };
             h_flex()
+                .debug_selector(move || format!("interp-{}", m as usize))
                 .id(("interp", m as usize))
                 .items_start()
                 .gap(px(14.))
@@ -87,7 +104,11 @@ impl AppView {
                     div()
                         .flex_none()
                         .text_size(px(13.))
-                        .text_color(if m == Interp::Double { t::warn() } else { t::muted() })
+                        .text_color(if m == Interp::Double {
+                            t::warn()
+                        } else {
+                            t::muted()
+                        })
                         .child(m.cost()),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.set_interp(m, window, cx)))
@@ -207,11 +228,16 @@ impl AppView {
             .child(ui::setting_row(
                 "呼出串流菜单",
                 "串流中调补帧、画质，或断开",
-                h_flex().gap(px(6.)).child(ui::menu_keys()).child(
-                    div().ml_auto().child(ui::link("change-keys", "修改").on_click(cx.listener(
-                        |this, _, window, cx| this.notify(window, cx, "改快捷键还没做"),
-                    ))),
-                ),
+                h_flex()
+                    .gap(px(6.))
+                    .child(ui::menu_keys())
+                    .child(
+                        div()
+                            .ml_auto()
+                            .child(ui::link("change-keys", "修改").on_click(cx.listener(
+                                |this, _, window, cx| this.notify(window, cx, "改快捷键还没做"),
+                            ))),
+                    ),
             ));
 
         let overlay_ix = match s.overlay {
@@ -228,7 +254,8 @@ impl AppView {
                     &["关闭", "简洁", "详细"],
                     overlay_ix,
                     cx.listener(|this, i: &usize, _, cx| {
-                        this.settings.overlay = [Overlay::Off, Overlay::Simple, Overlay::Detail][*i];
+                        this.settings.overlay =
+                            [Overlay::Off, Overlay::Simple, Overlay::Detail][*i];
                         cx.notify();
                     }),
                 ),
@@ -251,7 +278,7 @@ impl AppView {
                 v_flex()
                     .child(ui::page_title("设置"))
                     .child(
-                        ui::muted("这里是所有主机的默认值。主机页可以给单台主机另选预设和补帧。")
+                        ui::muted("这里的设置统一应用到所有已配对的 PS5。选择一套串流预设会自动套用对应的补帧和画质预设，也可以在下方继续微调。")
                             .mt(px(4.)),
                     ),
             )
@@ -270,16 +297,29 @@ impl AppView {
         Self::page_body(820., body)
     }
 
-    /// The default mode; a console that follows the default shows it too.
-    fn set_interp(&mut self, mode: Interp, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.interp = mode;
-        let follows = self.primary_host().is_some_and(|h| self.hosts[h].interp.is_none());
-        if follows {
-            let row = Interp::ALL.iter().position(|&m| m == mode).unwrap_or(0);
-            self.inputs.host_interp.update(cx, |state, cx| {
-                state.set_selected_index(Some(IndexPath::new(row)), window, cx)
+    /// Applies `preset` together with its corresponding 补帧, 画质 and 抖动缓冲
+    /// defaults, syncing the dropdowns on this page.
+    pub fn select_preset(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.apply_preset(preset);
+        let res_ix = index_in(&RESOLUTION_LINES, &self.settings.resolution);
+        let bit_ix = index_in(&BITRATE_KBPS, &self.settings.bitrate_kbps);
+        let codec_ix = index_in(&CODEC_PREFS, &self.settings.codec);
+        let jitter_ix = index_in(&JITTER_CAP_MS, &self.settings.jitter_cap_ms);
+        for (input, ix) in [
+            (&self.inputs.resolution, res_ix),
+            (&self.inputs.bitrate, bit_ix),
+            (&self.inputs.codec, codec_ix),
+            (&self.inputs.jitter, jitter_ix),
+        ] {
+            input.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(ix)), window, cx)
             });
         }
+        cx.notify();
+    }
+
+    fn set_interp(&mut self, mode: Interp, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.interp = mode;
         cx.notify();
     }
 }

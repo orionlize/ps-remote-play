@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+homepage = "https://github.com/orionlize/tether-ps5"
 
 [[bin]]
 name = "ps-gateway"
@@ -21,3 +22,34 @@ gwproto.workspace = true
 libc.workspace = true
 log.workspace = true
 serde_json = "1"
+
+# Packages (README, 安装). The service file is deploy's with the
+# packaged path: packaging/gateway-unit.sh writes it to packaging/out/.
+[package.metadata.deb]
+name = "tether-ps5-gateway"
+maintainer = "orionlize <orionlize@users.noreply.github.com>"
+copyright = "Tether for PS5 contributors"
+license-file = ["../LICENSE", "0"]
+section = "net"
+extended-description = """\
+The home gateway of Tether for PS5: it sits next to the console, holds its \
+Remote Play session and streams it to one client over its own protocol, \
+on the LAN or over Tailscale."""
+depends = "$auto"
+suggests = "tailscale"
+assets = [
+    ["target/release/ps-gateway", "usr/bin/ps-gateway", "755"],
+    ["../packaging/out/ps-gateway.service", "usr/lib/systemd/system/ps-gateway.service", "644"],
+    ["../deploy/ps-gateway.conf", "usr/share/doc/tether-ps5-gateway/ps-gateway.conf", "644"],
+    ["../docs/gateway.md", "usr/share/doc/tether-ps5-gateway/gateway.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "tether-ps5-gateway"
+summary = "PS5 Remote Play over weak networks: the home gateway"
+assets = [
+    { source = "target/release/ps-gateway", dest = "/usr/bin/ps-gateway", mode = "755" },
+    { source = "../packaging/out/ps-gateway.service", dest = "/usr/lib/systemd/system/ps-gateway.service", mode = "644" },
+    { source = "../deploy/ps-gateway.conf", dest = "/usr/share/doc/tether-ps5-gateway/ps-gateway.conf", mode = "644", doc = true },
+    { source = "../docs/gateway.md", dest = "/usr/share/doc/tether-ps5-gateway/gateway.md", mode = "644", doc = true },
+]

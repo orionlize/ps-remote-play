@@ -155,12 +155,15 @@ struct Counts {
 }
 
 pub fn run(args: GwStreamArgs) -> Result<()> {
-    let addr = api::resolve(&args.gateway).with_context(|| format!("resolving {}", args.gateway))?;
+    let addr =
+        api::resolve(&args.gateway).with_context(|| format!("resolving {}", args.gateway))?;
     let t0 = Instant::now();
     let mac = match &args.mac {
         Some(m) => m.clone(),
         None => {
-            let Response::Consoles { consoles } = api::call(addr, &Request::Consoles, Duration::from_secs(5))? else {
+            let Response::Consoles { consoles } =
+                api::call(addr, &Request::Consoles, Duration::from_secs(5))?
+            else {
                 bail!("unexpected answer to consoles");
             };
             let c = consoles
@@ -173,7 +176,11 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
         }
     };
     if args.wake {
-        match api::call(addr, &Request::Wake { mac: mac.clone() }, Duration::from_secs(40))? {
+        match api::call(
+            addr,
+            &Request::Wake { mac: mac.clone() },
+            Duration::from_secs(40),
+        )? {
             Response::Woke { ms } => println!("woke      in {ms} ms"),
             Response::Error { message, .. } => bail!("waking: {message}"),
             other => bail!("unexpected {other:?}"),
@@ -227,8 +234,16 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
     sigint::install();
 
     let log = Arc::new(Log::new());
-    let mut out = args.out.as_ref().map(|p| File::create(p).map(BufWriter::new)).transpose()?;
-    let mut timing = args.timing.as_ref().map(|p| File::create(p).map(BufWriter::new)).transpose()?;
+    let mut out = args
+        .out
+        .as_ref()
+        .map(|p| File::create(p).map(BufWriter::new))
+        .transpose()?;
+    let mut timing = args
+        .timing
+        .as_ref()
+        .map(|p| File::create(p).map(BufWriter::new))
+        .transpose()?;
     if let Some(t) = timing.as_mut() {
         writeln!(t, "arrival_us,frame,console_index,bytes,verdict")?;
     }
@@ -264,7 +279,8 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
                 Err(e) => println!("rebind failed: {e}"),
             }
         }
-        if first_frame.is_none() && now.saturating_duration_since(opened) > Duration::from_secs(40) {
+        if first_frame.is_none() && now.saturating_duration_since(opened) > Duration::from_secs(40)
+        {
             ended = Some("no frames within 40 s".into());
             break;
         }
@@ -275,7 +291,10 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
             match taps.next() {
                 Some(b) => {
                     let i = Button::ALL.iter().position(|&x| x == b).unwrap();
-                    link.set_input(PadState { buttons: 1 << i, ..PadState::IDLE });
+                    link.set_input(PadState {
+                        buttons: 1 << i,
+                        ..PadState::IDLE
+                    });
                     std::thread::sleep(Duration::from_millis(100));
                     link.set_input(PadState::IDLE);
                     println!("tapped    {}", b.name());
@@ -376,7 +395,8 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
                 let key = f.flags & FRAME_KEY != 0;
                 c.keyframes += u64::from(key);
                 if let Some(prev) = c.last_at {
-                    c.intervals_us.push(at.saturating_duration_since(prev).as_micros() as u64);
+                    c.intervals_us
+                        .push(at.saturating_duration_since(prev).as_micros() as u64);
                 }
                 c.last_at = Some(at);
                 let verdict = match tracker.as_mut() {
@@ -394,12 +414,17 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
                     }
                     Verdict::Drop { .. } => {
                         c.dropped += 1;
-                        link.send(&ClientMsg::Lost { first: f.frame, last: f.frame });
+                        link.send(&ClientMsg::Lost {
+                            first: f.frame,
+                            last: f.frame,
+                        });
                         false
                     }
                     Verdict::WaitKey => {
                         c.waited_for_key += 1;
-                        if last_key_ask.is_none_or(|t| at.saturating_duration_since(t) > Duration::from_millis(500)) {
+                        if last_key_ask.is_none_or(|t| {
+                            at.saturating_duration_since(t) > Duration::from_millis(500)
+                        }) {
                             last_key_ask = Some(at);
                             link.send(&ClientMsg::Keyframe);
                         }
@@ -431,7 +456,11 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
     }
 
     let stats = link.stats();
-    link.close(if args.keep { ByeReason::Detach } else { ByeReason::End });
+    link.close(if args.keep {
+        ByeReason::Detach
+    } else {
+        ByeReason::End
+    });
     if let Some(o) = out.as_mut() {
         o.flush()?;
     }
@@ -446,7 +475,10 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
     println!("1st frame {}", since(first_frame));
     println!("decodable {}", since(first_decodable));
     if let (Some(first), Some(last)) = (first_frame, c.last_at) {
-        let secs = last.saturating_duration_since(first).as_secs_f64().max(1e-3);
+        let secs = last
+            .saturating_duration_since(first)
+            .as_secs_f64()
+            .max(1e-3);
         println!(
             "video     {} frames ({} key) in {secs:.1} s = {:.1} fps, {:.2} Mbit/s",
             c.frames,
@@ -465,7 +497,9 @@ pub fn run(args: GwStreamArgs) -> Result<()> {
         lost_dgrams,
         stats.expected,
         100.0 * lost_dgrams as f64 / stats.expected.max(1) as f64,
-        stats.rtt.map_or("-".into(), |r| format!("{:.1} ms", r.as_secs_f64() * 1e3))
+        stats
+            .rtt
+            .map_or("-".into(), |r| format!("{:.1} ms", r.as_secs_f64() * 1e3))
     );
     let v = stats.video;
     println!(

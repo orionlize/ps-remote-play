@@ -196,8 +196,8 @@ impl Gpu {
             .queue_priorities(&priorities)];
         let features =
             vk::PhysicalDeviceFeatures::default().shader_storage_image_extended_formats(true);
-        let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
-            .shader_float16(c.shader_float16);
+        let mut vk12 =
+            vk::PhysicalDeviceVulkan12Features::default().shader_float16(c.shader_float16);
         let extensions = [ash::khr::push_descriptor::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
             .push_next(&mut vk12)

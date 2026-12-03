@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Checks formatting, builds and tests on every push to main and every pull
+# request: the workspace (gateway, crates, tools) on Ubuntu x86_64 and
+# ARM64, the client (its own workspace, needs SDL3 and a current FFmpeg) on
+# Arch Linux.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # Three workspaces: the main one, the client, the GPUI prototype.
+      - run: cargo fmt --all --check
+      - run: cargo fmt --check
+        working-directory: client
+      - run: cargo fmt --check
+        working-directory: tools/gpui-proto
+
+  workspace:
+    name: Gateway and crates (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Submodules (only what the build uses)
+        run: |
+          git submodule update --init third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init \
+              third-party/nanopb third-party/jerasure third-party/gf-complete
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              clang libclang-dev pkg-config libssl-dev libopus-dev glslc
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --workspace --all-targets
+      # interp's tests skip themselves without a Vulkan device.
+      - run: cargo test --locked --workspace
+
+  client:
+    name: Client (Arch Linux)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Build dependencies
+        run: |
+          grep -q '^DisableSandbox' /etc/pacman.conf \
+              || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git rust clang pkgconf shaderc \
+              openssl opus ffmpeg sdl3 vulkan-icd-loader \
+              libxkbcommon libxkbcommon-x11 libxcb wayland fontconfig freetype2 \
+              noto-fonts-cjk
+      - uses: actions/checkout@v4
+      - name: Submodules (only what the build uses)
+        run: |
+          git config --global --add safe.directory '*'
+          git submodule update --init third_party/chiaki-ng
+          git -C third_party/chiaki-ng submodule update --init \
+              third-party/nanopb third-party/jerasure third-party/gf-complete
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client -> ../target
+      # Headless: GPUI's test platform, a fake backend and a fake stream.
+      - run: cargo test --locked
+        working-directory: client

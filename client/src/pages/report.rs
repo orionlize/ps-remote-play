@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! 会话报告: how one session went and why it stalled (FR-OBS-04/05).
 //! Reached from 诊断 and from the dialogs that end a stream. Artboard
-//! "会话报告". Empty until the stream records sessions.
+//! "会话报告". The last session's, as SessionLog wrote it down; empty
+//! until a stream has ended.
 
 use std::time::Duration;
 
-use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    prelude::*, px,
+};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 
@@ -37,22 +41,23 @@ fn tip(text: SharedString) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyV
 
 impl AppView {
     pub fn render_report(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(r) = &self.report else {
+        let Some(r) = self.shown_report() else {
             return Self::page_body(
                 720.,
                 v_flex()
                     .debug_selector(|| "report-empty".into())
                     .gap(px(12.))
-                    .child(back_to_diagnostics(cx))
+                    .child(back_link(self.report_back, cx))
                     .child(ui::page_title("会话报告"))
                     .child(ui::muted(
-                        "还没有串流记录。串流接进客户端以后，每局结束都会在这里生成报告：每分钟的延迟、每次卡顿和断线的时间、时长和原因。",
+                        "还没有串流记录。每局串流结束后会在这里生成报告：每分钟的延迟、每次卡顿和断线的时间、时长和原因。",
                     )),
             );
         };
         let mut subline = format!(
-            "{} · 今天 {}–{}，{} 分钟 · {} · {}",
+            "{} · {} {}–{}，{} 分钟 · {} · {}",
             r.host,
+            r.day(&crate::pages::local_date()),
             hh_mm(r.start),
             hh_mm(r.end()),
             r.minutes,
@@ -65,7 +70,7 @@ impl AppView {
 
         let header = v_flex()
             .gap(px(12.))
-            .child(back_to_diagnostics(cx))
+            .child(back_link(self.report_back, cx))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -117,10 +122,15 @@ impl AppView {
         body = body.child(report_chart(r)).child(report_table(r));
         Self::page_body(1048., body)
     }
-
 }
 
-fn back_to_diagnostics(cx: &mut Context<AppView>) -> impl IntoElement {
+/// Back to 诊断 or 历史记录, whichever opened the report.
+fn back_link(back: Screen, cx: &mut Context<AppView>) -> impl IntoElement {
+    let label = if back == Screen::Reports {
+        "历史记录"
+    } else {
+        "诊断"
+    };
     h_flex().child(
         h_flex()
             .debug_selector(|| "report-back".into())
@@ -130,9 +140,13 @@ fn back_to_diagnostics(cx: &mut Context<AppView>) -> impl IntoElement {
             .text_color(t::muted())
             .cursor_pointer()
             .hover(|s| s.text_color(t::text()))
-            .child(ui::icon(gpui_component::IconName::ArrowLeft, 14., t::muted()))
-            .child("诊断")
-            .on_click(cx.listener(|this, _, _, cx| this.go(Screen::Main(Page::Diagnostics), cx))),
+            .child(ui::icon(
+                gpui_component::IconName::ArrowLeft,
+                14.,
+                t::muted(),
+            ))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.go(back, cx))),
     )
 }
 
@@ -200,12 +214,16 @@ fn report_summary(r: &SessionReport) -> impl IntoElement {
                     format!("共 {}", secs(r.frozen_ms())),
                     frozen_note,
                 ))
-                .child(row(
-                    false,
-                    "端到端延迟",
-                    format!("平均 {} ms", r.avg_latency()),
-                    format!("峰值 {peak} ms（{}）", r.minute_label(peak_minute)),
-                ))
+                .child(if peak == 0 {
+                    row(false, "估算延迟", "没测到".into(), String::new())
+                } else {
+                    row(
+                        false,
+                        "估算延迟",
+                        format!("平均 {} ms", r.avg_latency()),
+                        format!("峰值 {peak} ms（{}）", r.minute_label(peak_minute)),
+                    )
+                })
                 .child(row(
                     false,
                     "断线",
@@ -226,12 +244,27 @@ fn report_chart(r: &SessionReport) -> impl IntoElement {
             .h_full()
             .flex()
             .items_end()
-            .tooltip(tip(format!("{} · 平均 {ms} ms", r.minute_label(i)).into()))
-            .child(div().w_full().h(px(h)).rounded_t(px(4.)).bg(t::accent_text()))
+            .tooltip(tip(if ms == 0 {
+                format!("{} · 没测到", r.minute_label(i)).into()
+            } else {
+                format!("{} · 平均 {ms} ms", r.minute_label(i)).into()
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(h))
+                    .rounded_t(px(4.))
+                    .bg(t::accent_text()),
+            )
     });
     let lane = (0..r.latency.len()).map(|i| {
         let here: Vec<&Stall> = r.stalls.iter().filter(|s| r.minute_of(s) == i).collect();
-        let slot = div().flex_1().flex().justify_center().items_center().h(px(16.));
+        let slot = div()
+            .flex_1()
+            .flex()
+            .justify_center()
+            .items_center()
+            .h(px(16.));
         match here.first() {
             None => slot.into_any_element(),
             Some(first) => {
@@ -287,7 +320,7 @@ fn report_chart(r: &SessionReport) -> impl IntoElement {
         .child(
             h_flex()
                 .justify_between()
-                .child(ui::section_title("每分钟平均延迟"))
+                .child(ui::section_title("每分钟平均延迟（估算）"))
                 .child(
                     h_flex()
                         .gap(px(16.))
@@ -347,18 +380,28 @@ fn report_chart(r: &SessionReport) -> impl IntoElement {
                         .child(l)
                 })),
         )
+        .when(peak > 0, |d| {
+            d.child(
+                ui::small(format!(
+                    "{} {} {peak} ms。",
+                    r.minute_label(peak_minute),
+                    r.peak_note
+                ))
+                .mt(px(4.)),
+            )
+        })
         .child(
-            ui::small(format!(
-                "{} {} {peak} ms。",
-                r.minute_label(peak_minute),
-                r.peak_note
-            ))
-            .mt(px(4.)),
+            ui::caption("延迟按往返时间加抖动缓冲、解码和补帧的耗时估算，不含 PS5 编码和显示器。")
+                .text_color(t::subtle()),
         )
 }
 
 fn report_table(r: &SessionReport) -> impl IntoElement {
-    let cols = |time: AnyElement, kind: AnyElement, len: AnyElement, cause: AnyElement, note: AnyElement| {
+    let cols = |time: AnyElement,
+                kind: AnyElement,
+                len: AnyElement,
+                cause: AnyElement,
+                note: AnyElement| {
         h_flex()
             .gap(px(16.))
             .px(px(20.))
@@ -371,11 +414,24 @@ fn report_table(r: &SessionReport) -> impl IntoElement {
     let head = |s: &'static str| ui::caption(s).into_any_element();
     let rows = r.stalls.iter().map(|s| {
         cols(
-            div().font_family(t::MONO_FONT).text_size(px(13.)).child(hh_mm_ss(s.at)).into_any_element(),
+            div()
+                .font_family(t::MONO_FONT)
+                .text_size(px(13.))
+                .child(hh_mm_ss(s.at))
+                .into_any_element(),
             ui::dot_label(s.kind.label(), kind_color(s.kind)).into_any_element(),
-            div().font_weight(FontWeight::MEDIUM).child(secs(s.ms)).into_any_element(),
-            div().font_weight(FontWeight::MEDIUM).child(s.cause.label()).into_any_element(),
-            div().text_color(t::muted()).child(s.note).into_any_element(),
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(secs(s.ms))
+                .into_any_element(),
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(s.cause.label())
+                .into_any_element(),
+            div()
+                .text_color(t::muted())
+                .child(s.note.clone())
+                .into_any_element(),
         )
         .py(px(10.))
         .border_t_1()
@@ -395,10 +451,16 @@ fn report_table(r: &SessionReport) -> impl IntoElement {
                 .child(ui::small(r.cause_summary())),
         )
         .child(
-            cols(head("时间"), head("类型"), head("时长"), head("原因"), head("说明"))
-                .py(px(8.))
-                .border_t_1()
-                .border_color(t::divider()),
+            cols(
+                head("时间"),
+                head("类型"),
+                head("时长"),
+                head("原因"),
+                head("说明"),
+            )
+            .py(px(8.))
+            .border_t_1()
+            .border_color(t::divider()),
         )
         .children(rows)
 }

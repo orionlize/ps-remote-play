@@ -10,7 +10,7 @@
 # /etc/ps-gateway.conf (see deploy/ps-gateway.conf).
 
 [Unit]
-Description=ps-streaming gateway (PS5 Remote Play)
+Description=Tether for PS5 gateway (PS5 Remote Play)
 Wants=network-online.target
 After=network-online.target tailscaled.service
 

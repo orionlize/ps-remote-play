@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Where the pages' data comes from. `Local` is this computer: the pairings
 //! saved next to `probe`'s (`~/.config/ps-streaming/hosts`), discovery and
-//! wakeup on the home network, the home gateway's control connection,
-//! `tailscale status`, and checks of the machine itself. The tests swap in
+//! wakeup on the home network, the home gateway's control connection and
+//! the scan for one, and checks of the machine itself. The tests swap in
 //! a fake.
 //!
 //! Every call blocks (discovery listens for two seconds, a wakeup waits up
 //! to 30), so the app runs them on the background executor.
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -42,7 +43,8 @@ pub trait Backend: Send + Sync + 'static {
     fn psn_account(&self, code: &str) -> Result<psn::Account, psn::Error>;
     /// Wakes the console and waits until it is ready, or `WAKE_TIMEOUT`.
     fn wake(&self, mac: &str, addr: &str, cancel: &AtomicBool) -> Result<(), WakeError>;
-    fn tailscale(&self) -> TailscaleStatus;
+    /// The gateways that answer on the networks this computer is on.
+    fn scan_gateways(&self) -> Vec<Gateway>;
     fn environment(&self) -> Environment;
     /// Logs in to a paired console, or asks the gateway in `req.via` for
     /// it, and starts streaming; the rest arrives as the stream's events.
@@ -64,13 +66,42 @@ pub trait Backend: Send + Sync + 'static {
     fn gateway_call(&self, addr: &str, req: &Request, timeout: Duration) -> Result<Response>;
     /// This computer, as gateways know it (takeover is by device).
     fn device_id(&self) -> String;
+    /// This computer's Wi-Fi link now, if it streams over Wi-Fi.
+    fn wifi(&self) -> Option<Wifi> {
+        None
+    }
+    /// The settings saved last time; None the first time (or unreadable).
+    fn settings(&self) -> Option<Settings> {
+        None
+    }
+    fn save_settings(&self, _settings: &Settings) -> Result<()> {
+        Ok(())
+    }
+    /// The session reports kept on disk, newest first.
+    fn reports(&self) -> Vec<SessionReport> {
+        Vec::new()
+    }
+    /// Keeps a session's report, and only the newest `KEEP_REPORTS`.
+    fn save_report(&self, _report: &SessionReport) -> Result<()> {
+        Ok(())
+    }
 }
+
+/// Session reports kept on disk.
+pub const KEEP_REPORTS: usize = 30;
+const SETTINGS: &str = "settings.json";
 
 pub const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVER_FOR: Duration = Duration::from_secs(2);
 const REGIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// A gateway answers at once, but over DERP that can take a while.
 const GATEWAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per address in a scan: on the networks we're on, a gateway answers fast.
+const SCAN_TIMEOUT: Duration = Duration::from_millis(800);
+/// Addresses asked at once in a scan.
+const SCAN_WORKERS: usize = 64;
+/// Networks bigger than this are scanned only in the /24 around us.
+const SCAN_MIN_PREFIX: u8 = 22;
 /// The gateway waits for the console: a wakeup up to 30 s, pairing 10.
 const GATEWAY_WAKE_TIMEOUT: Duration = Duration::from_secs(40);
 const GATEWAY_PAIR_TIMEOUT: Duration = Duration::from_secs(20);
@@ -104,6 +135,69 @@ fn config_dir() -> Result<PathBuf> {
     Ok(hosts.parent().map(Path::to_path_buf).unwrap_or(hosts))
 }
 
+/// Session reports: $XDG_STATE_HOME/ps-streaming/reports
+/// (~/.local/state/ps-streaming/reports).
+fn reports_dir() -> Result<PathBuf> {
+    let state = match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let home = std::env::var_os("HOME").context("HOME is not set")?;
+            PathBuf::from(home).join(".local/state")
+        }
+    };
+    Ok(state.join("ps-streaming").join("reports"))
+}
+
+/// The readable reports in `dir`, newest first.
+fn reports_in(dir: &Path) -> Vec<SessionReport> {
+    report_files(dir)
+        .iter()
+        .rev()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str(&text)
+                .inspect_err(|e| log::warn!("{} unreadable: {e}", path.display()))
+                .ok()
+        })
+        .collect()
+}
+
+/// Writes `report` into `dir` and drops all but the newest `KEEP_REPORTS`.
+fn save_report_in(dir: &Path, report: &SessionReport) -> Result<()> {
+    let json = serde_json::to_string_pretty(report)?;
+    write_atomically(&dir.join(report.file_name()), json.as_bytes())?;
+    let files = report_files(dir);
+    for old in files.iter().take(files.len().saturating_sub(KEEP_REPORTS)) {
+        if let Err(e) = std::fs::remove_file(old) {
+            log::warn!("removing {}: {e}", old.display());
+        }
+    }
+    Ok(())
+}
+
+/// The reports in `dir`, oldest first (their names start with the time).
+fn report_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Writes next to `path` and renames over it, so a crash never leaves half
+/// a file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("no directory")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
 /// A random ID made on first use and kept in the config directory.
 fn device_id() -> String {
     let path = config_dir().map(|d| d.join("device-id"));
@@ -114,7 +208,9 @@ fn device_id() -> String {
         return text.trim().to_owned();
     }
     let mut bytes = [0u8; 16];
-    if let Err(e) = std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes)) {
+    if let Err(e) = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+    {
         log::warn!("no randomness for the device ID: {e}");
         bytes[..8].copy_from_slice(&(std::process::id() as u64 ^ 0x5053_3553).to_le_bytes());
     }
@@ -167,9 +263,11 @@ impl Backend for Local {
 
     fn start_stream(&self, req: StreamRequest) -> Result<Box<dyn Stream>> {
         if let Some(via) = &req.via {
-            let addr = api::resolve(&via.gateway).with_context(|| format!("找不到网关 {}", via.gateway))?;
+            let addr = api::resolve(&via.gateway)
+                .with_context(|| format!("找不到网关 {}", via.gateway))?;
             let reach = reach(&addr.ip().to_string());
-            let stream = LiveStream::through_gateway(req, addr, reach, &self.device, self.log.clone())?;
+            let stream =
+                LiveStream::through_gateway(req, addr, reach, &self.device, self.log.clone())?;
             return Ok(Box::new(stream));
         }
         let reach = reach(&req.addr);
@@ -186,7 +284,8 @@ impl Backend for Local {
         match addr {
             Some(a) => {
                 std::fs::create_dir_all(config_dir()?)?;
-                std::fs::write(&path, format!("{a}\n")).with_context(|| format!("writing {}", path.display()))
+                std::fs::write(&path, format!("{a}\n"))
+                    .with_context(|| format!("writing {}", path.display()))
             }
             None => match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -196,7 +295,9 @@ impl Backend for Local {
     }
 
     fn sync_skipped(&self) -> Vec<(String, String)> {
-        let Ok(text) = config_dir().and_then(|d| Ok(std::fs::read_to_string(d.join(SYNC_SKIPPED))?)) else {
+        let Ok(text) =
+            config_dir().and_then(|d| Ok(std::fs::read_to_string(d.join(SYNC_SKIPPED))?))
+        else {
             return Vec::new();
         };
         text.lines()
@@ -209,29 +310,54 @@ impl Backend for Local {
         let dir = config_dir()?;
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(SYNC_SKIPPED);
-        let text: String = skipped.iter().map(|(id, mac)| format!("{id} {mac}\n")).collect();
+        let text: String = skipped
+            .iter()
+            .map(|(id, mac)| format!("{id} {mac}\n"))
+            .collect();
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
 
     fn gateway_hello(&self, addr: &str) -> Result<Gateway> {
         let sock = api::resolve(addr.trim()).with_context(|| format!("找不到 {addr}"))?;
-        let asked = Instant::now();
-        let answer = api::call(sock, &Request::Hello, GATEWAY_TIMEOUT)
-            .with_context(|| format!("{sock} 上没有网关在应答"))?;
-        // A connection and a request: two round trips.
-        let rtt_ms = (asked.elapsed().as_millis() / 2) as u32;
-        let Response::Hello { name, version, id } = answer else {
-            bail!("{sock} 的回答不像网关：{answer:?}");
-        };
-        let path = reach(&sock.ip().to_string()).path.into();
-        Ok(Gateway {
-            name,
-            address: addr.trim().to_owned(),
-            version,
-            id,
-            path,
-            rtt_ms: Some(rtt_ms),
-        })
+        hello(sock, addr.trim(), GATEWAY_TIMEOUT)
+    }
+
+    fn scan_gateways(&self) -> Vec<Gateway> {
+        let nets: Vec<(Ipv4Addr, u8)> = consoles::netif::ipv4_networks()
+            .unwrap_or_else(|e| {
+                log::warn!("listing networks to scan: {e}");
+                Vec::new()
+            })
+            .iter()
+            .map(|n| (n.addr, n.prefix))
+            .collect();
+        let targets = scan_targets(&nets);
+        let next = AtomicUsize::new(0);
+        let found = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..SCAN_WORKERS.min(targets.len()) {
+                s.spawn(|| {
+                    while let Some(&ip) = targets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let sock = SocketAddr::from((ip, api::PORT));
+                        if let Ok(gw) = hello(sock, &ip.to_string(), SCAN_TIMEOUT) {
+                            found.lock().unwrap().push(gw);
+                        }
+                    }
+                });
+            }
+        });
+        let mut found = found.into_inner().unwrap();
+        log::info!(
+            "gateway scan: {} addresses on {} networks, {} found",
+            targets.len(),
+            nets.len(),
+            found.len()
+        );
+        // One row per gateway, however many networks it answers on.
+        found.sort_by(|a, b| (&a.id, a.rtt_ms).cmp(&(&b.id, b.rtt_ms)));
+        found.dedup_by(|a, b| a.id == b.id);
+        found.sort_by(|a, b| (&a.name, &a.address).cmp(&(&b.name, &b.address)));
+        found
     }
 
     fn gateway_call(&self, addr: &str, req: &Request, timeout: Duration) -> Result<Response> {
@@ -241,6 +367,35 @@ impl Backend for Local {
 
     fn device_id(&self) -> String {
         self.device.id.clone()
+    }
+
+    fn wifi(&self) -> Option<Wifi> {
+        wifi_link()
+    }
+
+    fn settings(&self) -> Option<Settings> {
+        let path = config_dir().ok()?.join(SETTINGS);
+        let text = std::fs::read_to_string(&path).ok()?;
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(s) => Some(s.sanitized()),
+            Err(e) => {
+                log::warn!("{} unreadable, using the defaults: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    fn save_settings(&self, settings: &Settings) -> Result<()> {
+        let json = serde_json::to_string_pretty(settings)?;
+        write_atomically(&config_dir()?.join(SETTINGS), json.as_bytes())
+    }
+
+    fn reports(&self) -> Vec<SessionReport> {
+        reports_dir().map(|d| reports_in(&d)).unwrap_or_default()
+    }
+
+    fn save_report(&self, report: &SessionReport) -> Result<()> {
+        save_report_in(&reports_dir()?, report)
     }
 
     fn discover(&self, registered: &[Registered]) -> Result<Vec<Found>> {
@@ -333,13 +488,8 @@ impl Backend for Local {
         })
     }
 
-    fn tailscale(&self) -> TailscaleStatus {
-        tailscale_status()
-    }
-
     fn environment(&self) -> Environment {
-        let tailscale = tailscale_status();
-        let mut checks = vec![lan_check(), tailscale_check(&tailscale.tailscale)];
+        let mut checks = vec![lan_check()];
         let (wifi, powersave) = wifi_check();
         checks.push(wifi);
         checks.push(gpu_check());
@@ -381,7 +531,9 @@ fn reach(addr: &str) -> Reach {
         consoles::route::Via::Lan => stream::Path::Lan,
         consoles::route::Via::Tunnel => stream::Path::Tunnel,
         consoles::route::Via::Tailscale => {
-            let status = Command::new("tailscale").args(["status", "--json"]).output();
+            let status = Command::new("tailscale")
+                .args(["status", "--json"])
+                .output();
             let json = status
                 .ok()
                 .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
@@ -391,7 +543,12 @@ fn reach(addr: &str) -> Reach {
             }
         }
     };
-    log::info!("the way to {addr}: {} out of {} (MTU {:?})", path.label(), route.iface, route.mtu);
+    log::info!(
+        "the way to {addr}: {} out of {} (MTU {:?})",
+        path.label(),
+        route.iface,
+        route.mtu
+    );
     Reach {
         path,
         mtu: route.chiaki_mtu(),
@@ -448,90 +605,53 @@ fn cidr_prefix(cidr: &str, ip: std::net::Ipv4Addr) -> Option<u32> {
     (u32::from(net) & mask == u32::from(ip) & mask).then_some(len)
 }
 
-// --- Tailscale -----------------------------------------------------------
+// --- Gateway scan --------------------------------------------------------
 
-fn tailscale_status() -> TailscaleStatus {
-    let output = match Command::new("tailscale").args(["status", "--json"]).output() {
-        Ok(o) => o,
-        Err(_) => {
-            return TailscaleStatus {
-                tailscale: Tailscale::NotInstalled,
-                devices: Vec::new(),
-            };
-        }
+/// Asks `sock` whether it's a gateway; `address` is what it was asked as.
+fn hello(sock: SocketAddr, address: &str, timeout: Duration) -> Result<Gateway> {
+    let asked = Instant::now();
+    let answer = api::call(sock, &Request::Hello, timeout)
+        .with_context(|| format!("{sock} 上没有网关在应答"))?;
+    // A connection and a request: two round trips.
+    let rtt_ms = (asked.elapsed().as_millis() / 2) as u32;
+    let Response::Hello { name, version, id } = answer else {
+        bail!("{sock} 的回答不像网关：{answer:?}");
     };
-    let stopped = TailscaleStatus {
-        tailscale: Tailscale::NotRunning,
-        devices: Vec::new(),
-    };
-    // It exits non-zero when stopped but still prints the JSON.
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return stopped;
-    };
-    parse_tailscale(&json).unwrap_or(stopped)
-}
-
-/// `tailscale status --json`: running, this device's name, and its peers.
-pub fn parse_tailscale(json: &serde_json::Value) -> Option<TailscaleStatus> {
-    if json["BackendState"].as_str() != Some("Running") {
-        return None;
-    }
-    let str_of = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
-    let device = str_of(&json["Self"], "HostName");
-    let mut devices: Vec<TsDevice> = json["Peer"]
-        .as_object()
-        .map(|peers| {
-            peers
-                .values()
-                .map(|p| {
-                    let os = str_of(p, "OS").to_ascii_lowercase();
-                    TsDevice {
-                        name: str_of(p, "HostName"),
-                        magic_dns: str_of(p, "DNSName").trim_end_matches('.').to_owned(),
-                        ip: p["TailscaleIPs"][0].as_str().unwrap_or("").to_owned(),
-                        kind: match os.as_str() {
-                            "ios" | "android" => DeviceKind::Phone,
-                            "linux" | "freebsd" | "openbsd" => DeviceKind::Server,
-                            _ => DeviceKind::Computer,
-                        },
-                        status: if p["Online"].as_bool() == Some(true) {
-                            DeviceStatus::Online
-                        } else {
-                            DeviceStatus::Offline
-                        },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Online first, then by name.
-    devices.sort_by(|a, b| {
-        (a.status == DeviceStatus::Offline, &a.name).cmp(&(b.status == DeviceStatus::Offline, &b.name))
-    });
-    Some(TailscaleStatus {
-        tailscale: Tailscale::Running { device },
-        devices,
+    let path = reach(&sock.ip().to_string()).path.into();
+    Ok(Gateway {
+        name,
+        address: address.to_owned(),
+        version,
+        id,
+        path,
+        rtt_ms: Some(rtt_ms),
     })
 }
 
-fn tailscale_check(tailscale: &Tailscale) -> Check {
-    match tailscale {
-        Tailscale::Running { device } => Check::ok(
-            "Tailscale",
-            format!("已连接 · 本机设备名 {device}"),
-            "已连接",
-        ),
-        Tailscale::NotRunning => Check::info(
-            "Tailscale",
-            "装了，没在运行。在外面连家里的网关要用；在家可以不开",
-            "没在运行",
-        ),
-        Tailscale::NotInstalled => Check::info(
-            "Tailscale",
-            "没装。在外面连家里的网关要用；在家可以不装",
-            "没装",
-        ),
+/// The addresses a scan asks: every other host on each network we're on
+/// (`(our address, prefix)`), but only the /24 around us on a network
+/// bigger than /22. A /32 (a point-to-point tunnel) has none.
+pub fn scan_targets(nets: &[(Ipv4Addr, u8)]) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    for &(addr, prefix) in nets {
+        let prefix = if prefix < SCAN_MIN_PREFIX { 24 } else { prefix };
+        if prefix >= 32 {
+            continue;
+        }
+        let mask = u32::MAX << (32 - prefix);
+        let net = u32::from(addr) & mask;
+        let last = net | !mask;
+        // A /31 has no network or broadcast address (RFC 3021).
+        let hosts = if prefix == 31 {
+            net..=last
+        } else {
+            net + 1..=last - 1
+        };
+        out.extend(hosts.map(Ipv4Addr::from).filter(|&ip| ip != addr));
     }
+    out.sort();
+    out.dedup();
+    out
 }
 
 // --- This machine --------------------------------------------------------
@@ -539,7 +659,10 @@ fn tailscale_check(tailscale: &Tailscale) -> Check {
 fn lan_check() -> Check {
     match consoles::netif::broadcast_interfaces() {
         Ok(ifs) if !ifs.is_empty() => {
-            let list: Vec<String> = ifs.iter().map(|i| format!("{} {}", i.name, i.addr)).collect();
+            let list: Vec<String> = ifs
+                .iter()
+                .map(|i| format!("{} {}", i.name, i.addr))
+                .collect();
             Check::ok(
                 "局域网",
                 format!("在 {} 上找 PS5", list.join("、")),
@@ -556,6 +679,100 @@ fn lan_check() -> Check {
 }
 
 /// Wi-Fi power saving on any wireless interface that is up.
+/// The first Wi-Fi interface in /proc/net/wireless with a signal level,
+/// and its band from `iw` if that's installed.
+pub fn wifi_link() -> Option<Wifi> {
+    let table = std::fs::read_to_string("/proc/net/wireless").ok()?;
+    let (iface, dbm) = wireless_level(&table)?;
+    let band = Command::new("iw")
+        .args(["dev", &iface, "link"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| band_of(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    Some(Wifi { band, dbm })
+}
+
+/// The interface and its level in dBm from /proc/net/wireless.
+fn wireless_level(table: &str) -> Option<(String, i32)> {
+    table.lines().skip(2).find_map(|line| {
+        let (iface, rest) = line.split_once(':')?;
+        let level: f32 = rest
+            .split_whitespace()
+            .nth(2)?
+            .trim_end_matches('.')
+            .parse()
+            .ok()?;
+        // Some drivers give 0..255 with 256 added to negative dBm.
+        let dbm = if level > 0.0 { level - 256.0 } else { level };
+        (dbm < 0.0 && dbm > -120.0).then(|| (iface.trim().to_owned(), dbm.round() as i32))
+    })
+}
+
+/// "5 GHz" from `iw dev <if> link`'s "freq: 5180".
+fn band_of(link: &str) -> Option<String> {
+    let freq: f32 = link
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("freq:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(
+        match freq as u32 {
+            2400..2500 => "2.4 GHz",
+            4900..5925 => "5 GHz",
+            5925..7125 => "6 GHz",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+#[cfg(test)]
+mod report_files_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_newest_reports_and_reads_the_last() {
+        let dir = std::env::temp_dir().join(format!("client-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(reports_in(&dir).is_empty());
+        for i in 0..KEEP_REPORTS as u32 + 3 {
+            let mut r = SessionReport::demo(String::new());
+            r.date = "2026-12-02".into();
+            r.start = 3600 + i * 60;
+            save_report_in(&dir, &r).unwrap();
+        }
+        // A broken newest file is passed over.
+        std::fs::write(dir.join("20261203-000000.json"), "{").unwrap();
+        let files = report_files(&dir);
+        assert_eq!(files.len(), KEEP_REPORTS + 1);
+        assert!(files[0].ends_with("20261202-010300.json"), "{files:?}");
+        let kept = reports_in(&dir);
+        assert_eq!(kept.len(), KEEP_REPORTS);
+        assert_eq!(kept[0].start, 3600 + (KEEP_REPORTS as u32 + 2) * 60);
+        assert_eq!(kept[KEEP_REPORTS - 1].start, 3600 + 3 * 60);
+        assert!(!dir.join("20261202-013200.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wifi_tests {
+    #[test]
+    fn reads_the_level_and_the_band() {
+        let table = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n  wld0: 0000   56.  -54.  -256        0      0      0     41      0        0\n";
+        assert_eq!(super::wireless_level(table), Some(("wld0".into(), -54)));
+        assert_eq!(super::wireless_level("a\nb\n"), None);
+        assert_eq!(
+            super::band_of("Connected to x\n\tfreq: 5180.0\n").as_deref(),
+            Some("5 GHz")
+        );
+        assert_eq!(super::band_of("\tfreq: 2412\n").as_deref(), Some("2.4 GHz"));
+    }
+}
+
 fn wifi_check() -> (Check, Option<Powersave>) {
     let wireless: Vec<String> = std::fs::read_dir("/sys/class/net")
         .into_iter()
@@ -575,7 +792,9 @@ fn wifi_check() -> (Check, Option<Powersave>) {
     }
     let mut unknown = Vec::new();
     for iface in &wireless {
-        let out = Command::new("iw").args(["dev", iface, "get", "power_save"]).output();
+        let out = Command::new("iw")
+            .args(["dev", iface, "get", "power_save"])
+            .output();
         match out.ok().filter(|o| o.status.success()) {
             Some(o) => {
                 let text = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
@@ -584,11 +803,7 @@ fn wifi_check() -> (Check, Option<Powersave>) {
                         iface: iface.clone(),
                         connection: nm_connection(iface),
                     };
-                    let check = Check::warn(
-                        "Wi-Fi 省电",
-                        format!("已开启（{iface}）"),
-                        "已开启",
-                    );
+                    let check = Check::warn("Wi-Fi 省电", format!("已开启（{iface}）"), "已开启");
                     return (check, Some(p));
                 }
             }
@@ -759,7 +974,9 @@ pub fn parse_controller(text: &str) -> Option<String> {
             "0ce6" => "DualSense".to_owned(),
             "0df2" => "DualSense Edge".to_owned(),
             "05c4" | "09cc" | "0ba0" => "DualShock 4".to_owned(),
-            _ => name.trim_start_matches("Sony Interactive Entertainment ").to_owned(),
+            _ => name
+                .trim_start_matches("Sony Interactive Entertainment ")
+                .to_owned(),
         };
         let bus = match field("Bus=").as_str() {
             "0003" => " · USB",
@@ -772,7 +989,12 @@ pub fn parse_controller(text: &str) -> Option<String> {
 }
 
 impl Check {
-    fn new(name: &'static str, state: CheckState, detail: impl Into<String>, public: impl Into<String>) -> Check {
+    fn new(
+        name: &'static str,
+        state: CheckState,
+        detail: impl Into<String>,
+        public: impl Into<String>,
+    ) -> Check {
         Check {
             name,
             state,
@@ -814,9 +1036,18 @@ pub fn gw_consoles(b: &dyn Backend, gateway: &str) -> Result<Vec<ConsoleInfo>> {
 
 /// Has the gateway wake a console and wait until it's ready. The gateway
 /// can't be stopped; `cancel` only drops the answer.
-pub fn gw_wake(b: &dyn Backend, gateway: &str, mac: &str, cancel: &AtomicBool) -> Result<(), WakeError> {
+pub fn gw_wake(
+    b: &dyn Backend,
+    gateway: &str,
+    mac: &str,
+    cancel: &AtomicBool,
+) -> Result<(), WakeError> {
     let answer = b
-        .gateway_call(gateway, &Request::Wake { mac: mac.into() }, GATEWAY_WAKE_TIMEOUT)
+        .gateway_call(
+            gateway,
+            &Request::Wake { mac: mac.into() },
+            GATEWAY_WAKE_TIMEOUT,
+        )
         .map_err(|e| WakeError::Other(format!("{e:#}")));
     if cancel.load(Ordering::Relaxed) {
         return Err(WakeError::Canceled);
@@ -832,7 +1063,13 @@ pub fn gw_wake(b: &dyn Backend, gateway: &str, mac: &str, cancel: &AtomicBool) -
 }
 
 /// Pairs the gateway with the console at `addr` (its LAN address).
-pub fn gw_register(b: &dyn Backend, gateway: &str, addr: &str, account: [u8; 8], pin: u32) -> Result<Registered, PairError> {
+pub fn gw_register(
+    b: &dyn Backend,
+    gateway: &str,
+    addr: &str,
+    account: [u8; 8],
+    pin: u32,
+) -> Result<Registered, PairError> {
     let req = Request::Register {
         addr: addr.into(),
         // The numeric form: the same 8 bytes, little-endian.
@@ -918,30 +1155,31 @@ I: Bus=0003 Vendor=054c Product=0ce6 Version=8111
 N: Name=\"Sony Interactive Entertainment DualSense Wireless Controller\"
 ";
         assert_eq!(parse_controller(text).as_deref(), Some("DualSense · USB"));
-        let bt = "I: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name=\"Wireless Controller\"\n";
+        let bt =
+            "I: Bus=0005 Vendor=054c Product=09cc Version=8100\nN: Name=\"Wireless Controller\"\n";
         assert_eq!(parse_controller(bt).as_deref(), Some("DualShock 4 · 蓝牙"));
         let other = "I: Bus=0003 Vendor=045e Product=028e Version=0110\nN: Name=\"Xbox\"\n";
         assert_eq!(parse_controller(other), None);
     }
 
     #[test]
-    fn tailscale_json() {
-        let json: serde_json::Value = serde_json::from_str(
-            r#"{"BackendState":"Running","Self":{"HostName":"laptop"},
-                "Peer":{"k1":{"HostName":"phone","DNSName":"phone.tail1.ts.net.","OS":"android",
-                              "TailscaleIPs":["100.70.3.9","fd7a::1"],"Online":false},
-                        "k2":{"HostName":"nas","DNSName":"nas.tail1.ts.net.","OS":"linux",
-                              "TailscaleIPs":["100.88.12.40"],"Online":true}}}"#,
-        )
-        .unwrap();
-        let s = parse_tailscale(&json).unwrap();
-        assert!(matches!(s.tailscale, Tailscale::Running { ref device } if device == "laptop"));
-        let names: Vec<&str> = s.devices.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["nas", "phone"], "online first");
-        assert_eq!(s.devices[0].magic_dns, "nas.tail1.ts.net");
-        assert_eq!(s.devices[1].kind, DeviceKind::Phone);
-        let stopped: serde_json::Value = serde_json::from_str(r#"{"BackendState":"Stopped"}"#).unwrap();
-        assert!(parse_tailscale(&stopped).is_none());
+    fn scan_targets_cover_our_networks() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // A /24: the other 253 hosts.
+        let t = scan_targets(&[(ip("192.168.1.5"), 24)]);
+        assert_eq!(t.len(), 253);
+        assert_eq!((t[0], t[252]), (ip("192.168.1.1"), ip("192.168.1.254")));
+        assert!(!t.contains(&ip("192.168.1.5")));
+        // A /16 only around us; a /32 tunnel not at all; overlaps once.
+        let t = scan_targets(&[
+            (ip("10.20.30.40"), 16),
+            (ip("10.20.30.41"), 24),
+            (ip("100.88.12.40"), 32),
+        ]);
+        assert_eq!(t.len(), 254);
+        assert!(t.iter().all(|a| a.octets()[..3] == [10, 20, 30]));
+        assert_eq!(scan_targets(&[(ip("10.0.0.2"), 31)]), [ip("10.0.0.3")]);
+        assert_eq!(scan_targets(&[(ip("172.16.0.9"), 22)]).len(), 1021);
     }
 
     #[test]
@@ -959,9 +1197,18 @@ N: Name=\"Sony Interactive Entertainment DualSense Wireless Controller\"
         let ps5: std::net::Ipv4Addr = "192.168.3.29".parse().unwrap();
         let leg = |pi| tailscale_leg(&json(pi), ps5);
         // The subnet route beats the exit node's default route.
-        assert_eq!(leg(r#""CurAddr":"","Relay":"aliyun","PeerRelay":"""#), stream::Path::TsDerp);
-        assert_eq!(leg(r#""CurAddr":"","Relay":"aliyun","PeerRelay":"100.64.0.7:40000""#), stream::Path::TsPeerRelay);
-        assert_eq!(leg(r#""CurAddr":"[2408::1]:41641","Relay":"aliyun""#), stream::Path::TsDirect);
+        assert_eq!(
+            leg(r#""CurAddr":"","Relay":"aliyun","PeerRelay":"""#),
+            stream::Path::TsDerp
+        );
+        assert_eq!(
+            leg(r#""CurAddr":"","Relay":"aliyun","PeerRelay":"100.64.0.7:40000""#),
+            stream::Path::TsPeerRelay
+        );
+        assert_eq!(
+            leg(r#""CurAddr":"[2408::1]:41641","Relay":"aliyun""#),
+            stream::Path::TsDirect
+        );
         assert_eq!(leg(r#""CurAddr":"""#), stream::Path::Tailscale);
         // Nobody routes it.
         let none: serde_json::Value = serde_json::from_str(r#"{"Peer":{}}"#).unwrap();

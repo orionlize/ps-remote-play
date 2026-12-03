@@ -11,7 +11,8 @@ use chiaki::Log;
 use chiaki::discovery::HostState;
 use chiaki::regist::{self, RegistError, RegistRequest};
 use gwproto::api::{
-    self, ConsoleInfo, ErrorCode, InUse, Pairing, PowerState, Request, Response, SessionInfo, StreamRequest,
+    self, ConsoleInfo, ErrorCode, InUse, Pairing, PowerState, Request, Response, SessionInfo,
+    StreamRequest,
 };
 use gwproto::wire::TOKEN_LEN;
 
@@ -55,7 +56,13 @@ fn error(code: ErrorCode, message: impl Into<String>) -> Response {
 }
 
 impl Gateway {
-    pub fn new(config: Config, log: Arc<Log>, directory: Directory, media: Arc<Media>, ops: Ops) -> Gateway {
+    pub fn new(
+        config: Config,
+        log: Arc<Log>,
+        directory: Directory,
+        media: Arc<Media>,
+        ops: Ops,
+    ) -> Gateway {
         Gateway {
             config,
             log,
@@ -73,9 +80,14 @@ impl Gateway {
         let mut out: Vec<(String, Status, Vec<Sample>)> = sessions
             .iter()
             .map(|(mac, h)| {
-                let st = h.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let st = h
+                    .status
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 let hist: Vec<Sample> = {
-                    let h: &VecDeque<Sample> = &h.history.lock().unwrap_or_else(PoisonError::into_inner);
+                    let h: &VecDeque<Sample> =
+                        &h.history.lock().unwrap_or_else(PoisonError::into_inner);
                     h.iter().copied().collect()
                 };
                 (mac.clone(), st, hist)
@@ -148,7 +160,12 @@ impl Gateway {
 
     fn session_info(&self, mac: &str, now: Instant) -> Option<SessionInfo> {
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        let st = sessions.get(mac)?.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let st = sessions
+            .get(mac)?
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if st.ended {
             return None;
         }
@@ -156,10 +173,14 @@ impl Gateway {
             device_id: st.device_id.clone(),
             device_name: st.device_name.clone(),
             attached: st.active(now),
-            seconds: st.started.map_or(0, |s| now.saturating_duration_since(s).as_secs()),
-            kept_left: st
-                .kept_since
-                .map(|k| st.keep.saturating_sub(now.saturating_duration_since(k)).as_secs()),
+            seconds: st
+                .started
+                .map_or(0, |s| now.saturating_duration_since(s).as_secs()),
+            kept_left: st.kept_since.map(|k| {
+                st.keep
+                    .saturating_sub(now.saturating_duration_since(k))
+                    .as_secs()
+            }),
             profile: st.profile,
         })
     }
@@ -242,9 +263,18 @@ impl Gateway {
             return error(ErrorCode::NotFound, "no address for the console");
         };
         log::info!("{mac}: waking at {addr}");
-        match consoles::wake(&saved.host, &addr, &self.log, Duration::from_secs(30), |_, _| true) {
+        match consoles::wake(
+            &saved.host,
+            &addr,
+            &self.log,
+            Duration::from_secs(30),
+            |_, _| true,
+        ) {
             Ok(took) => {
-                events::info(Some(&mac), format!("唤醒完成，用时 {:.1} 秒", took.as_secs_f32()));
+                events::info(
+                    Some(&mac),
+                    format!("唤醒完成，用时 {:.1} 秒", took.as_secs_f32()),
+                );
                 Response::Woke {
                     ms: took.as_millis() as u64,
                 }
@@ -262,7 +292,10 @@ impl Gateway {
 
     fn register(&self, addr: &str, account_id: &str, pin: &str) -> Response {
         let Some(psn_account_id) = consoles::parse_account_id(account_id) else {
-            return error(ErrorCode::BadRequest, "account_id: base64 PSN account ID or numeric user ID");
+            return error(
+                ErrorCode::BadRequest,
+                "account_id: base64 PSN account ID or numeric user ID",
+            );
         };
         let Some(pin) = consoles::parse_pin(pin) else {
             return error(ErrorCode::BadRequest, "pin: the 8 digits the console shows");
@@ -287,7 +320,10 @@ impl Gateway {
             },
             Err(RegistError::Failed) => {
                 events::warn(None, format!("和 {addr} 配对被拒绝：PIN 或账号 ID 不对"));
-                error(ErrorCode::Rejected, "the console turned the PIN or account ID down")
+                error(
+                    ErrorCode::Rejected,
+                    "the console turned the PIN or account ID down",
+                )
             }
             Err(RegistError::TimedOut) => {
                 events::warn(None, format!("和 {addr} 配对没有回应"));
@@ -316,13 +352,21 @@ impl Gateway {
                 log::info!(
                     "{mac}: took a pairing with {} from a client{}",
                     record.host.server_nickname,
-                    if record.login_pin.is_some() { ", with the login passcode" } else { "" }
+                    if record.login_pin.is_some() {
+                        ", with the login passcode"
+                    } else {
+                        ""
+                    }
                 );
                 events::info(
                     Some(&mac),
                     format!(
                         "收下了客户端同步来的配对{}",
-                        if record.login_pin.is_some() { "，带登录密码" } else { "" }
+                        if record.login_pin.is_some() {
+                            "，带登录密码"
+                        } else {
+                            ""
+                        }
                     ),
                 );
                 Response::Registered {
@@ -350,7 +394,9 @@ impl Gateway {
             profile: req.profile,
             protection: req.protection,
             path: req.path,
-            keep: req.keep_minutes.map(|m| Duration::from_secs(u64::from(m.clamp(1, MAX_KEEP_MINUTES)) * 60)),
+            keep: req
+                .keep_minutes
+                .map(|m| Duration::from_secs(u64::from(m.clamp(1, MAX_KEEP_MINUTES)) * 60)),
         };
         let answer = |resumed| Response::Stream {
             session: id,
@@ -360,16 +406,27 @@ impl Gateway {
         };
 
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        sessions.retain(|_, h| !h.status.lock().unwrap_or_else(PoisonError::into_inner).ended);
+        sessions.retain(|_, h| {
+            !h.status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ended
+        });
         if let Some(h) = sessions.get(&mac) {
-            let st = h.status.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let st = h
+                .status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             if st.active(now) && st.device_id != req.device_id && !req.takeover {
                 return Response::Error {
                     code: ErrorCode::InUse,
                     message: format!("{} is streaming it", st.device_name),
                     in_use: Some(InUse {
                         device_name: st.device_name,
-                        seconds: st.started.map_or(0, |s| now.saturating_duration_since(s).as_secs()),
+                        seconds: st
+                            .started
+                            .map_or(0, |s| now.saturating_duration_since(s).as_secs()),
                     }),
                 };
             }
@@ -396,7 +453,10 @@ impl Gateway {
                 .seen(&mac)
                 .is_some_and(|s| s.host.state == HostState::Standby)
             {
-                return error(ErrorCode::Console, "the console is in rest mode; wake it first");
+                return error(
+                    ErrorCode::Console,
+                    "the console is in rest mode; wake it first",
+                );
             }
             Console::Real {
                 addr,
@@ -419,5 +479,6 @@ impl Gateway {
 }
 
 fn normalize(mac: &str) -> Result<String, Response> {
-    consoles::store::normalize_mac(mac).map_err(|_| error(ErrorCode::BadRequest, "mac: 12 hex digits"))
+    consoles::store::normalize_mac(mac)
+        .map_err(|_| error(ErrorCode::BadRequest, "mac: 12 hex digits"))
 }

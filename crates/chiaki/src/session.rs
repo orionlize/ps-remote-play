@@ -479,7 +479,9 @@ unsafe extern "C" fn event_trampoline(event: *mut sys::ChiakiEvent, user: *mut c
         let sock = unsafe { (*cell(user).session.as_ptr()).stream_connection.takion.sock };
         match set_recv_buffer(sock, bytes) {
             Ok(got) => log::info!(target: "chiaki", "stream socket receive buffer: {got} bytes"),
-            Err(e) => log::warn!(target: "chiaki", "can't enlarge the stream socket's receive buffer: {e}"),
+            Err(e) => {
+                log::warn!(target: "chiaki", "can't enlarge the stream socket's receive buffer: {e}")
+            }
         }
     }
     with_handler(user, (), |h| h.event(event));
@@ -492,7 +494,13 @@ fn set_recv_buffer(sock: libc::c_int, bytes: u32) -> std::io::Result<u32> {
     let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: sock is a socket; the option value is a c_int of len bytes.
     let r = unsafe {
-        libc::setsockopt(sock, libc::SOL_SOCKET, libc::SO_RCVBUF, (&want as *const libc::c_int).cast(), len)
+        libc::setsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&want as *const libc::c_int).cast(),
+            len,
+        )
     };
     if r != 0 {
         return Err(std::io::Error::last_os_error());
@@ -501,7 +509,13 @@ fn set_recv_buffer(sock: libc::c_int, bytes: u32) -> std::io::Result<u32> {
     let mut got_len = len;
     // SAFETY: as above; got is writable for got_len bytes.
     let r = unsafe {
-        libc::getsockopt(sock, libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut got as *mut libc::c_int).cast(), &mut got_len)
+        libc::getsockopt(
+            sock,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&mut got as *mut libc::c_int).cast(),
+            &mut got_len,
+        )
     };
     if r != 0 {
         return Err(std::io::Error::last_os_error());
@@ -525,8 +539,14 @@ unsafe extern "C" fn video_trampoline(
     // SAFETY: chiaki calls this from its video receiver, on the thread that
     // owns frame_index_cur, with the receiver alive.
     let frame_index = unsafe {
-        let receiver = (*cell(user).session.as_ptr()).stream_connection.video_receiver;
-        if receiver.is_null() { 0 } else { (*receiver).frame_index_cur as u16 }
+        let receiver = (*cell(user).session.as_ptr())
+            .stream_connection
+            .video_receiver;
+        if receiver.is_null() {
+            0
+        } else {
+            (*receiver).frame_index_cur as u16
+        }
     };
     with_handler(user, true, |h| {
         h.video(VideoSample {

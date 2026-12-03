@@ -290,11 +290,7 @@ fn button(id: impl Into<ElementId>) -> Button {
 
 /// The primary call to action (40 px).
 pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    button(id)
-        .primary()
-        .label(label)
-        .h(px(40.))
-        .px(px(18.))
+    button(id).primary().label(label).h(px(40.)).px(px(18.))
 }
 
 /// The everyday secondary button (36 px).
@@ -388,7 +384,9 @@ pub fn radio_dot(on: bool) -> Div {
             d.bg(t::accent())
                 .child(div().size(px(8.)).rounded_full().bg(t::bg()))
         })
-        .when(!on, |d| d.bg(t::bg()).border_2().border_color(t::field_line()))
+        .when(!on, |d| {
+            d.bg(t::bg()).border_2().border_color(t::field_line())
+        })
 }
 
 /// A settings row: title and description on the left, control on the right.
@@ -492,23 +490,19 @@ pub fn dialog_header(
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
 ) -> Div {
-    h_flex()
-        .items_start()
-        .gap(px(14.))
-        .child(tile)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .line_height(px(24.))
-                        .font_weight(FontWeight::BOLD)
-                        .child(title.into()),
-                )
-                .child(small(subtitle)),
-        )
+    h_flex().items_start().gap(px(14.)).child(tile).child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title.into()),
+            )
+            .child(small(subtitle)),
+    )
 }
 
 /// A device on the tailnet, in a dialog (who holds the console).

@@ -245,8 +245,9 @@ mod tests {
     fn run(frames: u64, cap: Duration, delay: impl Fn(u64) -> Duration) -> Run {
         let t0 = Instant::now();
         let mut jb = JitterBuffer::new(60, cap, t0);
-        let mut arrivals: Vec<(Instant, u64)> =
-            (0..frames).map(|s| (t0 + PERIOD * s as u32 + delay(s), s)).collect();
+        let mut arrivals: Vec<(Instant, u64)> = (0..frames)
+            .map(|s| (t0 + PERIOD * s as u32 + delay(s), s))
+            .collect();
         arrivals.sort();
         let arrived: std::collections::HashMap<u64, Instant> =
             arrivals.iter().map(|&(t, s)| (s, t)).collect();
@@ -262,7 +263,10 @@ mod tests {
             };
             while i < arrivals.len() && arrivals[i].0 <= now {
                 // Back if a newer one went out first (overtaken on the way).
-                if jb.push(arrivals[i].0, arrivals[i].1, arrivals[i].1).is_some() {
+                if jb
+                    .push(arrivals[i].0, arrivals[i].1, arrivals[i].1)
+                    .is_some()
+                {
                     dropped += 1;
                 }
                 i += 1;
@@ -282,7 +286,11 @@ mod tests {
                 (got - want).abs() > 0.004
             })
             .count();
-        let max_wait = shown.iter().map(|(s, at)| *at - arrived[s]).max().unwrap_or_default();
+        let max_wait = shown
+            .iter()
+            .map(|(s, at)| *at - arrived[s])
+            .max()
+            .unwrap_or_default();
         Run {
             stutters,
             dropped,
@@ -361,7 +369,10 @@ mod tests {
             jb.pop(at + ms(100.0));
         }
         let later = jb.depth();
-        assert!(later < high - ms(5.0) && later > high - ms(16.0), "{high:?} -> {later:?}");
+        assert!(
+            later < high - ms(5.0) && later > high - ms(16.0),
+            "{high:?} -> {later:?}"
+        );
     }
 
     #[test]
@@ -387,7 +398,9 @@ mod tests {
         let steady = shown
             .windows(2)
             .skip(60)
-            .filter(|w| ((w[1].1 - w[0].1).as_secs_f64() - 2.0 * PERIOD.as_secs_f64()).abs() < 0.002)
+            .filter(|w| {
+                ((w[1].1 - w[0].1).as_secs_f64() - 2.0 * PERIOD.as_secs_f64()).abs() < 0.002
+            })
             .count();
         assert!(steady > 200, "{steady} of {} steady", shown.len());
     }

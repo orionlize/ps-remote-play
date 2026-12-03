@@ -61,7 +61,10 @@ pub fn parse(head: &str) -> Option<Request> {
 pub fn allowed_host(host: &str) -> bool {
     let name = if let Some(rest) = host.strip_prefix('[') {
         // [v6]:port
-        return rest.split(']').next().is_some_and(|ip| ip.parse::<IpAddr>().is_ok());
+        return rest
+            .split(']')
+            .next()
+            .is_some_and(|ip| ip.parse::<IpAddr>().is_ok());
     } else {
         match host.rsplit_once(':') {
             Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -72,13 +75,25 @@ pub fn allowed_host(host: &str) -> bool {
         return true;
     }
     let name = name.trim_end_matches('.').to_ascii_lowercase();
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
         return false;
     }
     !name.contains('.')
-        || [".local", ".lan", ".home", ".internal", ".localdomain", ".home.arpa", ".ts.net"]
-            .iter()
-            .any(|d| name.ends_with(d))
+        || [
+            ".local",
+            ".lan",
+            ".home",
+            ".internal",
+            ".localdomain",
+            ".home.arpa",
+            ".ts.net",
+        ]
+        .iter()
+        .any(|d| name.ends_with(d))
 }
 
 struct Answer {
@@ -97,7 +112,11 @@ fn answer(status: &'static str, kind: &'static str, body: impl Into<Vec<u8>>) ->
 
 fn route(req: &Request, gateway: &Gateway) -> Answer {
     if req.method != "GET" && req.method != "HEAD" {
-        return answer("405 Method Not Allowed", "text/plain; charset=utf-8", "read-only\n");
+        return answer(
+            "405 Method Not Allowed",
+            "text/plain; charset=utf-8",
+            "read-only\n",
+        );
     }
     if req.host.as_deref().is_some_and(|h| !allowed_host(h)) {
         return answer(
@@ -144,7 +163,11 @@ pub fn serve(mut conn: TcpStream, gateway: &Gateway) -> io::Result<()> {
     let mut buf = [0u8; 2048];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
         if head.len() > MAX_HEAD {
-            let a = answer("431 Request Header Fields Too Large", "text/plain; charset=utf-8", "");
+            let a = answer(
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "",
+            );
             return write(&mut conn, &a, false);
         }
         let n = conn.read(&mut buf)?;
@@ -154,7 +177,11 @@ pub fn serve(mut conn: TcpStream, gateway: &Gateway) -> io::Result<()> {
         head.extend_from_slice(&buf[..n]);
     }
     let Some(req) = std::str::from_utf8(&head).ok().and_then(parse) else {
-        let a = answer("400 Bad Request", "text/plain; charset=utf-8", "bad request\n");
+        let a = answer(
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "bad request\n",
+        );
         return write(&mut conn, &a, false);
     };
     let a = route(&req, gateway);
@@ -175,7 +202,10 @@ mod tests {
 
     #[test]
     fn parses_a_request_head() {
-        let r = parse("GET /api/status?x=1 HTTP/1.1\r\nUser-Agent: t\r\nhost:  192.168.3.2:9420 \r\n\r\n").unwrap();
+        let r = parse(
+            "GET /api/status?x=1 HTTP/1.1\r\nUser-Agent: t\r\nhost:  192.168.3.2:9420 \r\n\r\n",
+        )
+        .unwrap();
         assert_eq!(r.method, "GET");
         assert_eq!(r.path, "/api/status");
         assert_eq!(r.host.as_deref(), Some("192.168.3.2:9420"));
@@ -199,7 +229,13 @@ mod tests {
         ] {
             assert!(allowed_host(ok), "{ok}");
         }
-        for no in ["evil.example.com", "gateway.attacker.net:9420", "", "a b", "[nope]:1"] {
+        for no in [
+            "evil.example.com",
+            "gateway.attacker.net:9420",
+            "",
+            "a b",
+            "[nope]:1",
+        ] {
             assert!(!allowed_host(no), "{no}");
         }
     }

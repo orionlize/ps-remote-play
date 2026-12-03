@@ -53,7 +53,10 @@ pub enum Tone {
 
 impl Row {
     pub fn new(label: &'static str) -> Row {
-        Row { label, cells: Vec::new() }
+        Row {
+            label,
+            cells: Vec::new(),
+        }
     }
 
     pub fn cell(mut self, value: impl Into<String>, unit: &'static str) -> Row {
@@ -67,7 +70,12 @@ impl Row {
     }
 
     /// A cell with a small tag before the number.
-    pub fn tagged(mut self, tag: &'static str, value: impl Into<String>, unit: &'static str) -> Row {
+    pub fn tagged(
+        mut self,
+        tag: &'static str,
+        value: impl Into<String>,
+        unit: &'static str,
+    ) -> Row {
         self.cells.push(Cell {
             tag,
             value: value.into(),
@@ -183,12 +191,14 @@ impl Painter {
     fn shape(&mut self, text: &str, size: f32, weight: Weight, color: Color) -> Shaped {
         let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * 1.4));
         buffer.set_size(None, None);
-        let attrs = Attrs::new().family(Family::Name(theme::UI_FONT)).weight(weight);
+        let attrs = Attrs::new()
+            .family(Family::Name(theme::UI_FONT))
+            .weight(weight);
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
-        let (width, baseline) = buffer
-            .layout_runs()
-            .fold((0.0f32, 0.0f32), |(w, b), r| (w.max(r.line_w), if b == 0.0 { r.line_y } else { b }));
+        let (width, baseline) = buffer.layout_runs().fold((0.0f32, 0.0f32), |(w, b), r| {
+            (w.max(r.line_w), if b == 0.0 { r.line_y } else { b })
+        });
         Shaped {
             buffer,
             width,
@@ -221,7 +231,8 @@ impl Painter {
                         Tone::Bad => BAD,
                     };
                     ShapedCell {
-                        tag: (!c.tag.is_empty()).then(|| self.shape(c.tag, UNIT_SIZE * scale, Weight::MEDIUM, UNIT)),
+                        tag: (!c.tag.is_empty())
+                            .then(|| self.shape(c.tag, UNIT_SIZE * scale, Weight::MEDIUM, UNIT)),
                         value: self.shape(&c.value, VALUE_SIZE * scale, Weight::BOLD, color),
                         unit: (!c.unit.is_empty())
                             .then(|| self.shape(c.unit, UNIT_SIZE * scale, Weight::MEDIUM, UNIT)),
@@ -254,11 +265,21 @@ impl Painter {
             starts.push(x);
             x += (w.0 + w.1 + w.2).ceil() + col_gap;
         }
-        let table_w = if rows.is_empty() { 0.0 } else { x - col_gap + pad_x };
+        let table_w = if rows.is_empty() {
+            0.0
+        } else {
+            x - col_gap + pad_x
+        };
         let notes_w = notes.iter().map(|n| n.width).fold(0.0, f32::max).ceil() + 2.0 * pad_x;
         let table_h = rows.len() as f32 * row_h;
-        let gap = if rows.is_empty() || notes.is_empty() { 0.0 } else { s(NOTE_GAP) };
-        let height = (table_h + gap + notes.len() as f32 * note_h + 2.0 * pad_y).ceil().max(1.0) as u32;
+        let gap = if rows.is_empty() || notes.is_empty() {
+            0.0
+        } else {
+            s(NOTE_GAP)
+        };
+        let height = (table_h + gap + notes.len() as f32 * note_h + 2.0 * pad_y)
+            .ceil()
+            .max(1.0) as u32;
         let width = table_w.max(notes_w).ceil().max(1.0) as u32;
 
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
@@ -303,7 +324,15 @@ impl Painter {
         }
         let shadow = scale.round().max(1.0);
         for (t, x, y) in &mut put {
-            self.draw(&mut t.buffer, SHADOW, *x + shadow, *y + shadow, &mut pixels, width, height);
+            self.draw(
+                &mut t.buffer,
+                SHADOW,
+                *x + shadow,
+                *y + shadow,
+                &mut pixels,
+                width,
+                height,
+            );
             let color = t.color;
             self.draw(&mut t.buffer, color, *x, *y, &mut pixels, width, height);
         }
@@ -317,18 +346,32 @@ impl Painter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, buffer: &mut Buffer, color: Color, x: f32, y: f32, pixels: &mut [u8], width: u32, height: u32) {
+    fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        color: Color,
+        x: f32,
+        y: f32,
+        pixels: &mut [u8],
+        width: u32,
+        height: u32,
+    ) {
         let (ox, oy) = (x.round() as i32, y.round() as i32);
-        buffer.draw(&mut self.fonts, &mut self.cache, color, |gx, gy, gw, gh, c| {
-            for y in gy..gy + gh as i32 {
-                for x in gx..gx + gw as i32 {
-                    let (px, py) = (x + ox, y + oy);
-                    if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                        blend(pixels, width, px as u32, py as u32, c.as_rgba(), 1.0);
+        buffer.draw(
+            &mut self.fonts,
+            &mut self.cache,
+            color,
+            |gx, gy, gw, gh, c| {
+                for y in gy..gy + gh as i32 {
+                    for x in gx..gx + gw as i32 {
+                        let (px, py) = (x + ox, y + oy);
+                        if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+                            blend(pixels, width, px as u32, py as u32, c.as_rgba(), 1.0);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 }
 
@@ -349,7 +392,11 @@ fn blend(pixels: &mut [u8], width: u32, x: u32, y: u32, rgba: [u8; 4], cover: f3
     }
     let i = (y as usize * width as usize + x as usize) * 4;
     for c in 0..4 {
-        let src = if c == 3 { a } else { f32::from(rgba[c]) / 255.0 * a };
+        let src = if c == 3 {
+            a
+        } else {
+            f32::from(rgba[c]) / 255.0 * a
+        };
         let dst = f32::from(pixels[i + c]) / 255.0;
         pixels[i + c] = ((src + dst * (1.0 - a)) * 255.0).round() as u8;
     }
@@ -380,7 +427,10 @@ mod tests {
     fn as_text_a_row_a_line() {
         let mut hud = sample();
         hud.notes.push("按 Esc 打开菜单".into());
-        assert_eq!(hud.to_string(), "帧率 60 FPS\nCPU 23 % · 进程 4 %\n按 Esc 打开菜单");
+        assert_eq!(
+            hud.to_string(),
+            "帧率 60 FPS\nCPU 23 % · 进程 4 %\n按 Esc 打开菜单"
+        );
     }
 
     #[test]
@@ -388,15 +438,27 @@ mod tests {
         let mut p = Painter::new();
         let two = p.paint(&sample(), 1.0);
         let mut more = sample();
-        more.rows.push(Row::new("内存").cell("6.2", "GB").tagged("进程", "412", "MB"));
+        more.rows.push(
+            Row::new("内存")
+                .cell("6.2", "GB")
+                .tagged("进程", "412", "MB"),
+        );
         let three = p.paint(&more, 1.0);
         assert_eq!(two.height, 2 * 20 + 2 * 7);
         assert_eq!(three.height, two.height + 20);
         // Amber label pixels: red high, blue low.
-        let amber = two.pixels.chunks(4).filter(|p| p[0] > 0x90 && p[2] < 0x50).count();
+        let amber = two
+            .pixels
+            .chunks(4)
+            .filter(|p| p[0] > 0x90 && p[2] < 0x50)
+            .count();
         assert!(amber > 20, "{amber}");
         // Light number pixels.
-        let bright = two.pixels.chunks(4).filter(|p| p[0] > 0xB0 && p[2] > 0xB0).count();
+        let bright = two
+            .pixels
+            .chunks(4)
+            .filter(|p| p[0] > 0xB0 && p[2] > 0xB0)
+            .count();
         assert!(bright > 20, "{bright}");
         let at2 = p.paint(&sample(), 2.0);
         assert_eq!((at2.x, at2.y, at2.height), (48, 40, 2 * two.height));

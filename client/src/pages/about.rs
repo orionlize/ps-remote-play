@@ -18,14 +18,18 @@ const THIRD_PARTY: [(&str, &str, &str); 3] = [
     ("Lucide", "图标", "ISC"),
 ];
 
-/// The placeholder until the project has a public repository.
-const REPO: &str = "[仓库地址]";
+/// Where the source is (AGPL: the running version's must be reachable).
+pub const REPO: &str = "https://github.com/orionlize/tether-ps5";
 
 impl AppView {
     pub fn render_about(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit = crate::COMMIT;
         let clean = commit.trim_end_matches("-dirty");
-        let version_line = format!("{} · 提交 {commit} · {}", crate::VERSION, crate::COMMIT_DATE);
+        let version_line = format!(
+            "{} · 提交 {commit} · {}",
+            crate::VERSION,
+            crate::COMMIT_DATE
+        );
         let source_url = format!("{REPO}/tree/{clean}");
 
         let header = h_flex()
@@ -36,18 +40,22 @@ impl AppView {
                 v_flex()
                     .flex_1()
                     .min_w(px(260.))
-                    .child(ui::page_title(crate::APP_NAME))
+                    .child(ui::page_title(crate::APP_FULL_NAME))
                     .child(
                         ui::muted("在网络不稳的地方玩家里的 PS5：延迟不累积，断线不掉会话。")
                             .mt(px(2.)),
                     )
-                    .child(ui::mono(version_line.clone()).mt(px(2.)).text_color(t::muted())),
+                    .child(
+                        ui::mono(version_line.clone())
+                            .mt(px(2.))
+                            .text_color(t::muted()),
+                    ),
             )
             .child(
                 ui::secondary_button("copy-version", "复制版本信息")
                     .icon(IconName::Copy)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let text = format!("{} {version_line}", crate::APP_NAME);
+                        let text = format!("{} {version_line}", crate::APP_FULL_NAME);
                         this.copy(&text, window, cx);
                     })),
             );
@@ -73,14 +81,12 @@ impl AppView {
                             .border_color(t::field_line())
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(ui::mono(source_url)),
+                            .child(ui::mono(source_url.clone())),
                     )
                     .child(
                         ui::secondary_button("open-source", "打开")
                             .icon(IconName::ExternalLink)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.notify(window, cx, "仓库地址还没定，定了以后这里打开这个提交的源代码");
-                            })),
+                            .on_click(move |_, _, cx| cx.open_url(&source_url)),
                     ),
             );
 
@@ -90,7 +96,9 @@ impl AppView {
                 .items_start()
                 .border_t_1()
                 .border_color(t::divider())
-                .when(head, |d| d.text_color(t::subtle()).font_weight(FontWeight::MEDIUM))
+                .when(head, |d| {
+                    d.text_color(t::subtle()).font_weight(FontWeight::MEDIUM)
+                })
                 .child(
                     cell(name)
                         .w(px(200.))
@@ -98,7 +106,12 @@ impl AppView {
                         .whitespace_nowrap()
                         .when(!head, |d| d.font_weight(FontWeight::MEDIUM)),
                 )
-                .child(cell(used).flex_1().min_w_0().when(!head, |d| d.text_color(t::muted())))
+                .child(
+                    cell(used)
+                        .flex_1()
+                        .min_w_0()
+                        .when(!head, |d| d.text_color(t::muted())),
+                )
                 .child(
                     cell(license)
                         .w(px(220.))

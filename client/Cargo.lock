@@ -1083,6 +1083,7 @@ dependencies = [
  "pkg-config",
  "psn",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "wayland-backend",
  "wayland-client",
